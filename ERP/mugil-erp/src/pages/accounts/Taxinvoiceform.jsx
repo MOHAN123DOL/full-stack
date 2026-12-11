@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import "./TaxInvoice.css";
 import { useNavigate, useLocation } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
@@ -9,6 +9,528 @@ import Loading from "../../components/loading";
 import ErrorState from "../../components/error";
 import api from "../../api/axios";
 import { useAuth } from "../../context/AuthContext";
+
+/* ============================================================
+   Tax Invoice - printable column schema
+   Single source of truth for the form, preview, PDF and print.
+   The print page receives this configuration in its payload.
+   ============================================================ */
+
+/* Printable columns, INCLUDING SL.NO. The form's Actions column and the
+   Unit input (printed inside Quantity) are not counted. */
+const MAX_PRINTABLE_COLUMNS = 6;
+
+const COLUMN_TYPES = [
+  { value: "text", label: "Text" },
+  { value: "multiline", label: "Multiline text" },
+  { value: "number", label: "Number" },
+  { value: "decimal", label: "Decimal" },
+  { value: "date", label: "Date" },
+];
+
+/* "default" keeps the existing look: left aligned in print, and right
+   aligned numeric inputs in the form. */
+const COLUMN_ALIGNMENTS = ["default", "left", "center", "right"];
+
+const MAX_LABEL_LENGTH = 40;
+const CUSTOM_MIN_WIDTH = 8;
+const CUSTOM_DEFAULT_WIDTH = 12;
+
+const LABEL_SUGGESTIONS = [
+  "Drawing Number",
+  "Part Number",
+  "Material Grade",
+  "Size",
+  "Weight",
+  "UOM",
+  "HSN Code",
+  "Batch Number",
+  "Reference Number",
+  "Remarks",
+];
+
+/* Order, labels and widths are those of the original print template. */
+const BUILTINS = [
+  { key: "sno", label: "SL.NO", type: "number", width: 6, minWidth: 5, required: true },
+  { key: "description", label: "Description of Goods", type: "text", width: 32, minWidth: 22, required: true },
+  { key: "hsn", label: "HSN / SAC", type: "text", width: 12, minWidth: 8, required: false },
+  { key: "quantity", label: "Quantity", type: "decimal", width: 15, minWidth: 9, required: true },
+  { key: "rate", label: "Rate", type: "decimal", width: 17.5, minWidth: 12, required: true },
+  { key: "amount", label: "Amount Rs", type: "decimal", width: 17.5, minWidth: 14, required: true },
+];
+
+const toColumn = (spec) => ({
+  id: `col_${spec.key}`,
+  key: spec.key,
+  label: spec.label,
+  type: spec.type,
+  width: spec.width,
+  minWidth: spec.minWidth,
+  required: spec.required,
+  /* Locked = technical key and data type cannot change. */
+  locked: true,
+  custom: false,
+  align: "default",
+});
+
+const createDefaultColumns = () => BUILTINS.map(toColumn);
+
+const roundWidth = (n) => Math.round(n * 100) / 100;
+
+const totalWidth = (columns) =>
+  roundWidth(columns.reduce((sum, c) => sum + (Number(c.width) || 0), 0));
+
+const withOrder = (columns) =>
+  columns.map((column, index) => ({ ...column, order: index }));
+
+const maxColumnsMessage = (max = MAX_PRINTABLE_COLUMNS) =>
+  `Maximum ${max} columns are allowed for this document. Remove an existing optional column before adding a new column.`;
+
+function validateColumns(columns) {
+  const errors = [];
+  if (!Array.isArray(columns) || !columns.length) {
+    return ["The column configuration is missing."];
+  }
+  if (columns.length > MAX_PRINTABLE_COLUMNS) {
+    errors.push(maxColumnsMessage());
+  }
+
+  const ids = new Set();
+  const keys = new Set();
+  columns.forEach((c) => {
+    const name = String(c.label || "").trim() || c.key || "(unnamed)";
+    if (!/^[A-Za-z0-9_]{1,64}$/.test(c.id || "") || !/^[A-Za-z0-9_]{1,64}$/.test(c.key || "")) {
+      errors.push(`Column "${name}" has an invalid identifier.`);
+    }
+    if (ids.has(c.id) || keys.has(c.key)) {
+      errors.push(`Column "${name}" has a duplicate identifier.`);
+    }
+    ids.add(c.id);
+    keys.add(c.key);
+
+    if (!String(c.label || "").trim()) errors.push("Every column needs a heading.");
+    if (String(c.label || "").length > MAX_LABEL_LENGTH) {
+      errors.push(`Heading "${name}" is longer than ${MAX_LABEL_LENGTH} characters.`);
+    }
+    if (!COLUMN_TYPES.some((t) => t.value === c.type)) {
+      errors.push(`Column "${name}" has an unknown data type.`);
+    }
+    if (!COLUMN_ALIGNMENTS.includes(c.align)) {
+      errors.push(`Column "${name}" has an unknown alignment.`);
+    }
+    const width = Number(c.width);
+    if (!Number.isFinite(width) || width < c.minWidth || width > 100) {
+      errors.push(`Column "${name}" needs a width of at least ${c.minWidth}%.`);
+    }
+  });
+
+  BUILTINS.filter((b) => b.required).forEach((b) => {
+    if (!keys.has(b.key)) errors.push(`Mandatory column "${b.label}" is missing.`);
+  });
+  if (columns[0]?.key !== "sno") errors.push("SL.NO must be the first column.");
+  if (Math.abs(totalWidth(columns) - 100) > 0.05) {
+    errors.push(`Column widths must total 100% (currently ${totalWidth(columns)}%).`);
+  }
+
+  return [...new Set(errors)];
+}
+
+/* Scales widths to exactly 100% while respecting every minimum. */
+function fitWidths(columns) {
+  const result = columns.map((c) => ({
+    ...c,
+    width: Math.max(c.minWidth, Number(c.width) || c.minWidth),
+  }));
+  for (let pass = 0; pass < 12; pass++) {
+    const diff = roundWidth(100 - totalWidth(result));
+    if (Math.abs(diff) < 0.01) break;
+    const flexible = result.filter((c) => diff > 0 || c.width > c.minWidth);
+    if (!flexible.length) break;
+    const base = flexible.reduce((s, c) => s + c.width, 0);
+    flexible.forEach((c) => {
+      c.width = roundWidth(Math.max(c.minWidth, c.width + (diff * c.width) / base));
+    });
+  }
+  const rest = roundWidth(100 - totalWidth(result));
+  const description = result.find((c) => c.key === "description");
+  if (description && Math.abs(rest) >= 0.01) {
+    description.width = roundWidth(Math.max(description.minWidth, description.width + rest));
+  }
+  return result;
+}
+
+/* Gives a new column space from Description first, then re-fits if needed. */
+function insertColumn(columns, column) {
+  const next = columns.map((c) => ({ ...c }));
+  const description = next.find((c) => c.key === "description");
+  const spare = description ? description.width - description.minWidth : 0;
+  next.push(column);
+  if (spare >= column.width) {
+    description.width = roundWidth(description.width - column.width);
+    return next;
+  }
+  return fitWidths(next);
+}
+
+function addCustomColumn(columns, label, type = "text") {
+  const key = `custom_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  return insertColumn(columns, {
+    id: `col_${key}`,
+    key,
+    label,
+    type,
+    width: CUSTOM_DEFAULT_WIDTH,
+    minWidth: CUSTOM_MIN_WIDTH,
+    required: false,
+    locked: false,
+    custom: true,
+    align: "default",
+  });
+}
+
+const restorableColumns = (columns) =>
+  BUILTINS.filter((b) => !columns.some((c) => c.key === b.key)).map(toColumn);
+
+const restoreColumn = (columns, column) => insertColumn(columns, { ...column });
+
+function removeColumn(columns, id) {
+  const target = columns.find((c) => c.id === id);
+  if (!target || target.required) return columns;
+  const next = columns.filter((c) => c.id !== id).map((c) => ({ ...c }));
+  const description = next.find((c) => c.key === "description");
+  if (description) description.width = roundWidth(description.width + target.width);
+  return fitWidths(next);
+}
+
+function moveColumn(columns, id, direction) {
+  const from = columns.findIndex((c) => c.id === id);
+  const to = from + direction;
+  /* Position 0 is reserved for SL.NO. */
+  if (from < 1 || to < 1 || to >= columns.length) return columns;
+  const next = [...columns];
+  [next[from], next[to]] = [next[to], next[from]];
+  return next;
+}
+
+const getCellValue = (item, column) =>
+  column.custom ? item.customFields?.[column.key] ?? "" : item[column.key] ?? "";
+
+const columnHasData = (items, column) =>
+  items.some((item) => String(getCellValue(item, column)).trim() !== "");
+
+/* Reads a saved configuration. Extra or invalid columns are NOT dropped:
+   they are returned with errors so the user can fix them. */
+function readSavedColumns(saved) {
+  if (saved === undefined || saved === null) {
+    return { columns: createDefaultColumns(), errors: [] };
+  }
+  if (!Array.isArray(saved) || !saved.length || saved.some((c) => !c || typeof c !== "object")) {
+    return {
+      columns: createDefaultColumns(),
+      errors: ["The saved column configuration could not be read. Default columns are shown."],
+    };
+  }
+
+  const columns = [...saved]
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+    .map((raw) => {
+      const builtin = BUILTINS.find((b) => b.key === raw.key);
+      const base = builtin
+        ? toColumn(builtin)
+        : {
+            id: String(raw.id || ""),
+            key: String(raw.key || ""),
+            type: String(raw.type || "text"),
+            minWidth: CUSTOM_MIN_WIDTH,
+            required: false,
+            locked: false,
+            custom: true,
+          };
+      return {
+        ...base,
+        label: String(raw.label ?? builtin?.label ?? ""),
+        width: Number(raw.width) || base.width || CUSTOM_DEFAULT_WIDTH,
+        align: raw.align || "default",
+      };
+    });
+
+  return { columns, errors: validateColumns(columns) };
+}
+
+/* ============================================================
+   MANAGE COLUMNS DIALOG
+   ============================================================ */
+
+/* Edits a draft copy; nothing changes in the form until Apply. */
+function ColumnManager({ columns, items, onApply, onClose }) {
+  const [draft, setDraft] = useState(() => columns.map((c) => ({ ...c })));
+  const [newLabel, setNewLabel] = useState("");
+  const [newType, setNewType] = useState("text");
+  const [message, setMessage] = useState("");
+  const dialogRef = useRef(null);
+
+  useEffect(() => {
+    const previous = document.activeElement;
+    dialogRef.current?.focus();
+    return () => previous?.focus?.();
+  }, []);
+
+  const update = (id, patch) => {
+    setMessage("");
+    setDraft((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+  };
+
+  const limitReached = draft.length >= MAX_PRINTABLE_COLUMNS;
+
+  const handleAdd = () => {
+    if (limitReached) {
+      setMessage(maxColumnsMessage());
+      window.alert(maxColumnsMessage());
+      return;
+    }
+    if (!newLabel.trim()) {
+      setMessage("Enter a heading for the new column.");
+      return;
+    }
+    setDraft(addCustomColumn(draft, newLabel.trim(), newType));
+    setNewLabel("");
+    setMessage("");
+  };
+
+  const handleRestore = (column) => {
+    if (limitReached) {
+      setMessage(maxColumnsMessage());
+      window.alert(maxColumnsMessage());
+      return;
+    }
+    setDraft(restoreColumn(draft, column));
+    setMessage("");
+  };
+
+  const handleDelete = (column) => {
+    if (column.required) return;
+    const warnings = [];
+    if (column.key === "hsn") {
+      warnings.push(
+        "HSN / SAC is normally a required particular on a GST tax invoice. Remove it only if your accountant confirms it is not needed.",
+      );
+    }
+    if (columnHasData(items, column)) {
+      warnings.push(
+        column.custom
+          ? "This column contains item data, which will be deleted when you click Apply."
+          : "This column contains item data. It will no longer be printed.",
+      );
+    }
+    if (warnings.length && !window.confirm(`Delete "${column.label}"?\n\n${warnings.join("\n\n")}`)) {
+      return;
+    }
+    setDraft(removeColumn(draft, column.id));
+    setMessage("");
+  };
+
+  const handleReset = () => {
+    const losesData = draft.some((c) => c.custom && columnHasData(items, c));
+    if (
+      losesData &&
+      !window.confirm("Reset to default columns? Data in custom columns will be deleted when you click Apply.")
+    ) {
+      return;
+    }
+    setDraft(createDefaultColumns());
+    setMessage("");
+  };
+
+  const handleApply = () => {
+    const trimmed = draft.map((c) => ({ ...c, label: c.label.trim(), width: Number(c.width) }));
+    const errors = validateColumns(trimmed);
+    if (errors.length) {
+      setMessage(errors.join(" "));
+      return;
+    }
+    onApply(trimmed);
+  };
+
+  const total = totalWidth(draft);
+
+  return (
+    <div className="cm-overlay">
+      <div
+        className="cm-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="cm-title"
+        tabIndex={-1}
+        ref={dialogRef}
+        onKeyDown={(e) => e.key === "Escape" && onClose()}
+      >
+        <div className="cm-header">
+          <h3 id="cm-title">Manage Columns</h3>
+          <span className="cm-count">
+            Columns used: {draft.length} / {MAX_PRINTABLE_COLUMNS}
+          </span>
+        </div>
+
+        <div className="cm-body">
+          {draft.map((column, index) => (
+            <div className="cm-row" key={column.id}>
+              <div className="cm-move">
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  aria-label={`Move ${column.label} up`}
+                  disabled={index <= 1}
+                  onClick={() => setDraft(moveColumn(draft, column.id, -1))}
+                >
+                  ↑
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  aria-label={`Move ${column.label} down`}
+                  disabled={index === 0 || index === draft.length - 1}
+                  onClick={() => setDraft(moveColumn(draft, column.id, 1))}
+                >
+                  ↓
+                </button>
+              </div>
+
+              <label className="cm-field cm-field-label">
+                <span>Heading</span>
+                <input
+                  className="form-input"
+                  value={column.label}
+                  maxLength={MAX_LABEL_LENGTH}
+                  onChange={(e) => update(column.id, { label: e.target.value })}
+                />
+              </label>
+
+              <label className="cm-field">
+                <span>Type</span>
+                <select
+                  className="form-input"
+                  value={column.type}
+                  disabled={column.locked}
+                  onChange={(e) => update(column.id, { type: e.target.value })}
+                >
+                  {COLUMN_TYPES.map((t) => (
+                    <option key={t.value} value={t.value}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="cm-field">
+                <span>Align</span>
+                <select
+                  className="form-input"
+                  value={column.align}
+                  onChange={(e) => update(column.id, { align: e.target.value })}
+                >
+                  {COLUMN_ALIGNMENTS.map((a) => (
+                    <option key={a} value={a}>
+                      {a}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="cm-field cm-field-width">
+                <span>Width % (min {column.minWidth})</span>
+                <input
+                  className="form-input"
+                  type="number"
+                  step="0.5"
+                  min={column.minWidth}
+                  max="100"
+                  value={column.width}
+                  onChange={(e) => update(column.id, { width: e.target.value })}
+                />
+              </label>
+
+              {column.required ? (
+                <span className="cm-required">Mandatory</span>
+              ) : (
+                <button type="button" className="btn btn-danger btn-sm" onClick={() => handleDelete(column)}>
+                  Delete
+                </button>
+              )}
+            </div>
+          ))}
+
+          <div className="cm-add">
+            <input
+              className="form-input"
+              list="cm-suggestions"
+              placeholder="New column heading"
+              aria-label="New column heading"
+              maxLength={MAX_LABEL_LENGTH}
+              value={newLabel}
+              onChange={(e) => setNewLabel(e.target.value)}
+            />
+            <datalist id="cm-suggestions">
+              {LABEL_SUGGESTIONS.map((s) => (
+                <option key={s} value={s} />
+              ))}
+            </datalist>
+            <select
+              className="form-input"
+              aria-label="New column type"
+              value={newType}
+              onChange={(e) => setNewType(e.target.value)}
+            >
+              {COLUMN_TYPES.map((t) => (
+                <option key={t.value} value={t.value}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
+            <button type="button" className="btn btn-secondary" onClick={handleAdd}>
+              + Add Column
+            </button>
+            {restorableColumns(draft).map((c) => (
+              <button key={c.id} type="button" className="btn btn-outline" onClick={() => handleRestore(c)}>
+                Restore {c.label}
+              </button>
+            ))}
+          </div>
+
+          {limitReached && <p className="form-hint">{maxColumnsMessage()}</p>}
+
+          <div className="cm-total">
+            <span>Total width: {total}%</span>
+            {Math.abs(total - 100) > 0.05 && (
+              <button type="button" className="btn btn-outline btn-sm" onClick={() => setDraft(fitWidths(draft))}>
+                Fit to 100%
+              </button>
+            )}
+          </div>
+
+          {message && (
+            <div className="form-error-text" role="alert">
+              {message}
+            </div>
+          )}
+        </div>
+
+        <div className="cm-footer">
+          <button type="button" className="btn btn-outline-danger" onClick={handleReset}>
+            Reset to Default
+          </button>
+          <div className="cm-footer-right">
+            <button type="button" className="btn btn-secondary" onClick={onClose}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-primary" onClick={handleApply}>
+              Apply
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 /* ============================================================
    ENDPOINTS
@@ -109,6 +631,7 @@ const emptyItem = () => ({
   quantity: "",
   unit: "",
   rate: "",
+  customFields: {},
 });
 
 const defaultFormData = {
@@ -144,6 +667,9 @@ const defaultFormData = {
   accountNumber: "",
   branch: "",
   ifsc: "",
+
+  /* Not stored by the backend: lives in this browser session only. */
+  includeDigitalSignature: false,
 
   declaration:
     "We declare that this invoice shows the actual price of the goods described and that all particulars are true and correct.",
@@ -275,6 +801,52 @@ const partiesAreEqual = (a, b) => {
 };
 
 /* ============================================================
+   SAVED COLUMN CONFIG + ITEMS
+   Both travel inside the existing `items` and `document_data`
+   payload fields. They survive a reload only if the backend
+   stores those fields and returns them.
+   ============================================================ */
+
+const parseDocumentData = (record) => {
+  const raw = record?.document_data;
+  if (typeof raw !== "string") return raw || {};
+  try {
+    return JSON.parse(raw) || {};
+  } catch {
+    return {};
+  }
+};
+
+const sameItem = (a, b) =>
+  ["description", "quantity", "rate"].every(
+    (k) => String(a?.[k] ?? "") === String(b?.[k] ?? "") ||
+      (k !== "description" && Number(a?.[k]) === Number(b?.[k])),
+  );
+
+const normalizeItems = (record, idPrefix) => {
+  const snapshot = parseDocumentData(record).items || [];
+  return record.items.map((item, index) => {
+    /* Fall back to the snapshot only when it is clearly the same row. */
+    const backup = sameItem(item, snapshot[index]) ? snapshot[index] : null;
+    return {
+      ...item,
+      id: item.id ?? `${idPrefix}-${index}`,
+      description: item.description ?? "",
+      hsn: item.hsn ?? "",
+      quantity: item.quantity ?? "",
+      unit: item.unit ?? "",
+      rate: item.rate ?? "",
+      customFields: {
+        ...(item.customFields ?? item.custom_fields ?? backup?.customFields ?? {}),
+      },
+    };
+  });
+};
+
+const savedColumnsOf = (record) =>
+  record?.column_config ?? parseDocumentData(record).columnConfig;
+
+/* ============================================================
    COMPONENT
    ============================================================ */
 
@@ -296,6 +868,18 @@ export default function TaxInvoiceForm() {
   const [formData, setFormData] = useState(defaultFormData);
   const [items, setItems] = useState([emptyItem()]);
   const [saveStatus, setSaveStatus] = useState("");
+
+  /* Printable column configuration */
+  const [columns, setColumns] = useState(createDefaultColumns);
+  const [columnManagerOpen, setColumnManagerOpen] = useState(false);
+  const columnErrors = useMemo(() => validateColumns(columns), [columns]);
+  const [columnLoadWarning, setColumnLoadWarning] = useState("");
+
+  const applySavedColumns = useCallback((record) => {
+    const result = readSavedColumns(savedColumnsOf(record));
+    setColumns(result.columns);
+    setColumnLoadWarning(result.errors.join(" "));
+  }, []);
 
   /* Receiver / Consignee customer selection state */
   const [customers, setCustomers] = useState([]);
@@ -489,8 +1073,9 @@ export default function TaxInvoiceForm() {
         }));
 
         if (Array.isArray(serverData.items) && serverData.items.length) {
-          setItems(serverData.items);
+          setItems(normalizeItems(serverData, invoiceNumber));
         }
+        if (savedColumnsOf(serverData)) applySavedColumns(serverData);
       } else {
         setFormData((prev) => ({ ...prev, invoiceNumber }));
       }
@@ -500,7 +1085,7 @@ export default function TaxInvoiceForm() {
     } finally {
       setInvoiceNumberLoading(false);
     }
-  }, [accessToken]);
+  }, [accessToken, applySavedColumns]);
 
   /* ============================================================
      LOAD EXISTING TAX INVOICE FROM ACCOUNTS REPORTS
@@ -561,6 +1146,8 @@ export default function TaxInvoiceForm() {
           sgstPct: invoice.sgst_percent ?? 9,
           igstPct: invoice.igst_percent ?? 0,
           roundedOff: invoice.rounded_off ?? 0,
+          /* Never auto-applied to a loaded document. */
+          includeDigitalSignature: false,
           bankName: invoice.bank_name ?? prev.bankName,
           accountNumber: invoice.account_number ?? prev.accountNumber,
           branch: invoice.branch ?? prev.branch,
@@ -570,21 +1157,12 @@ export default function TaxInvoiceForm() {
         }));
 
         if (Array.isArray(invoice.items) && invoice.items.length > 0) {
-          setItems(
-            invoice.items.map((item, index) => ({
-              ...item,
-              id: item.id ?? `${invoice.invoice_number}-${index}`,
-              description: item.description ?? "",
-              hsn: item.hsn ?? "",
-              quantity: item.quantity ?? "",
-              unit: item.unit ?? "",
-              rate: item.rate ?? "",
-            })),
-          );
+          setItems(normalizeItems(invoice, invoice.invoice_number));
         } else {
           setItems([emptyItem()]);
         }
 
+        applySavedColumns(invoice);
         setNumberChoice("existing");
       } catch (error) {
         console.error("Failed to load existing tax invoice:", error);
@@ -597,7 +1175,7 @@ export default function TaxInvoiceForm() {
         setInvoiceNumberLoading(false);
       }
     },
-    [accessToken],
+    [accessToken, applySavedColumns],
   );
 
   /* ============================================================
@@ -619,6 +1197,8 @@ export default function TaxInvoiceForm() {
       ifsc: prev.ifsc,
     }));
     setItems([emptyItem()]);
+    setColumns(createDefaultColumns());
+    setColumnLoadWarning("");
     if (accessToken) {
       await loadInvoiceNumber();
     }
@@ -658,6 +1238,32 @@ export default function TaxInvoiceForm() {
     setItems((prev) =>
       prev.map((it) => (it.id === id ? { ...it, [field]: value } : it)),
     );
+  };
+
+  const updateCustomValue = (id, key, value) => {
+    setItems((prev) =>
+      prev.map((it) =>
+        it.id === id
+          ? { ...it, customFields: { ...it.customFields, [key]: value } }
+          : it,
+      ),
+    );
+  };
+
+  const applyColumns = (next) => {
+    /* Drop values of deleted custom columns (the user already confirmed). */
+    const keys = new Set(next.filter((c) => c.custom).map((c) => c.key));
+    setItems((prev) =>
+      prev.map((it) => ({
+        ...it,
+        customFields: Object.fromEntries(
+          Object.entries(it.customFields || {}).filter(([k]) => keys.has(k)),
+        ),
+      })),
+    );
+    setColumns(next);
+    setColumnLoadWarning("");
+    setColumnManagerOpen(false);
   };
 
   const addRow = () => setItems((prev) => [...prev, emptyItem()]);
@@ -1085,6 +1691,8 @@ export default function TaxInvoiceForm() {
     },
     formData,
     items: itemsWithAmount,
+    columnConfig: withOrder(columns),
+    maxColumns: MAX_PRINTABLE_COLUMNS,
     receiver: formData.receiverDetails,
     consignee: formData.consigneeDetails,
     placeOfSupply: {
@@ -1193,7 +1801,11 @@ export default function TaxInvoiceForm() {
       declaration: formData.declaration || "",
       enclosures: formData.enclosures || {},
 
-      document_data: previewData,
+      /* The signature choice is a session-only preference: it is not sent. */
+      document_data: {
+        ...previewData,
+        formData: { ...previewData.formData, includeDigitalSignature: undefined },
+      },
     };
 
     try {
@@ -1234,6 +1846,11 @@ export default function TaxInvoiceForm() {
       return;
     }
 
+    if (columnErrors.length) {
+      setSubmitError(columnErrors.join(" "));
+      return;
+    }
+
     const saved = await saveInvoiceToBackend();
     if (!saved) return;
 
@@ -1248,6 +1865,69 @@ export default function TaxInvoiceForm() {
         "Invoice saved, but the print preview could not be loaded.",
       );
     }
+  };
+
+  /* ============================================================
+     ITEM CELL (input control follows the column data type)
+     ============================================================ */
+  const columnClass = (column) =>
+    `ti-col-${column.custom ? "custom" : column.key}`;
+
+  const alignStyle = (column) =>
+    column.align === "default" ? undefined : { textAlign: column.align };
+
+  const renderCell = (it, idx, column) => {
+    const cellProps = { className: columnClass(column) };
+
+    if (column.key === "sno") {
+      return <td {...cellProps} style={alignStyle(column)}>{idx + 1}</td>;
+    }
+
+    if (column.key === "amount") {
+      return (
+        <td
+          className={`form-table-amount ${columnClass(column)}`}
+          style={alignStyle(column)}
+        >
+          ₹
+          {it.amount.toLocaleString("en-IN", {
+            minimumFractionDigits: 2,
+          })}
+        </td>
+      );
+    }
+
+    const numeric = column.type === "number" || column.type === "decimal";
+    const inputProps = {
+      "aria-label": `${column.label}, row ${idx + 1}`,
+      value: getCellValue(it, column),
+      style: alignStyle(column),
+      onChange: (e) =>
+        column.custom
+          ? updateCustomValue(it.id, column.key, e.target.value)
+          : updateItem(it.id, column.key, e.target.value),
+    };
+
+    return (
+      <td {...cellProps}>
+        {column.type === "multiline" ? (
+          <textarea className="form-textarea" rows={2} {...inputProps} />
+        ) : (
+          <input
+            className={`form-input${numeric ? " form-input-number" : ""}`}
+            type={numeric ? "number" : column.type === "date" ? "date" : "text"}
+            step={
+              column.custom && numeric
+                ? column.type === "number"
+                  ? "1"
+                  : "any"
+                : undefined
+            }
+            {...inputProps}
+          />
+        )}
+      </td>
+    );
   };
 
   /* ============================================================
@@ -1985,17 +2665,40 @@ export default function TaxInvoiceForm() {
             <h3 className="form-section-title">Invoice Items</h3>
 
             <div className="form-section-body">
+              <div className="ti-items-toolbar">
+                <span className="ti-column-count">
+                  Columns used: {columns.length} / {MAX_PRINTABLE_COLUMNS}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  onClick={() => setColumnManagerOpen(true)}
+                >
+                  Manage Columns
+                </button>
+              </div>
+
+              {(columnLoadWarning || columnErrors.length > 0) && (
+                <div className="form-error-text ti-column-errors" role="alert">
+                  {columnLoadWarning || columnErrors.join(" ")}
+                </div>
+              )}
+
               <div className="form-table-wrapper">
-                <table className="form-table form-table-wide">
+                <table className="form-table form-table-wide ti-items-table">
                   <thead>
                     <tr>
-                      <th style={{ width: 40 }}>SL</th>
-                      <th>Description of Goods</th>
-                      <th style={{ width: 100 }}>HSN/SAC</th>
-                      <th style={{ width: 90 }}>Quantity</th>
-                      <th style={{ width: 80 }}>Unit</th>
-                      <th style={{ width: 110 }}>Rate</th>
-                      <th style={{ width: 120 }}>Amount</th>
+                      {columns.map((column) => (
+                        <React.Fragment key={column.id}>
+                          <th
+                            className={columnClass(column)}
+                            style={alignStyle(column)}
+                          >
+                            {column.label}
+                          </th>
+                          {column.key === "quantity" && <th>Unit</th>}
+                        </React.Fragment>
+                      ))}
                       <th style={{ width: 130 }}>Actions</th>
                     </tr>
                   </thead>
@@ -2003,67 +2706,24 @@ export default function TaxInvoiceForm() {
                   <tbody>
                     {itemsWithAmount.map((it, idx) => (
                       <tr key={it.id}>
-                        <td>{idx + 1}</td>
-
-                        <td>
-                          <input
-                            className="form-input"
-                            value={it.description}
-                            onChange={(e) =>
-                              updateItem(it.id, "description", e.target.value)
-                            }
-                          />
-                        </td>
-
-                        <td>
-                          <input
-                            className="form-input"
-                            value={it.hsn}
-                            onChange={(e) =>
-                              updateItem(it.id, "hsn", e.target.value)
-                            }
-                          />
-                        </td>
-
-                        <td>
-                          <input
-                            className="form-input form-input-number"
-                            type="number"
-                            value={it.quantity}
-                            onChange={(e) =>
-                              updateItem(it.id, "quantity", e.target.value)
-                            }
-                          />
-                        </td>
-
-                        <td>
-                          <input
-                            className="form-input"
-                            value={it.unit}
-                            onChange={(e) =>
-                              updateItem(it.id, "unit", e.target.value)
-                            }
-                            placeholder="Mtrs"
-                          />
-                        </td>
-
-                        <td>
-                          <input
-                            className="form-input form-input-number"
-                            type="number"
-                            value={it.rate}
-                            onChange={(e) =>
-                              updateItem(it.id, "rate", e.target.value)
-                            }
-                          />
-                        </td>
-
-                        <td className="form-table-amount">
-                          ₹
-                          {it.amount.toLocaleString("en-IN", {
-                            minimumFractionDigits: 2,
-                          })}
-                        </td>
+                        {columns.map((column) => (
+                          <React.Fragment key={column.id}>
+                            {renderCell(it, idx, column)}
+                            {column.key === "quantity" && (
+                              <td className="ti-col-unit">
+                                <input
+                                  className="form-input"
+                                  aria-label="Unit"
+                                  value={it.unit}
+                                  onChange={(e) =>
+                                    updateItem(it.id, "unit", e.target.value)
+                                  }
+                                  placeholder="Mtrs"
+                                />
+                              </td>
+                            )}
+                          </React.Fragment>
+                        ))}
 
                         <td>
                           <div className="form-table-actions">
@@ -2090,6 +2750,15 @@ export default function TaxInvoiceForm() {
                   </tbody>
                 </table>
               </div>
+
+              {columnManagerOpen && (
+                <ColumnManager
+                  columns={columns}
+                  items={items}
+                  onApply={applyColumns}
+                  onClose={() => setColumnManagerOpen(false)}
+                />
+              )}
 
               <button
                 type="button"
@@ -2294,6 +2963,28 @@ export default function TaxInvoiceForm() {
                   </label>
                 ))}
               </div>
+            </div>
+          </section>
+
+          {/* 10. Signature Settings */}
+          <section className="form-section">
+            <h3 className="form-section-title">Signature Settings</h3>
+
+            <div className="form-section-body">
+              <label className="form-checkbox">
+                <input
+                  type="checkbox"
+                  checked={formData.includeDigitalSignature === true}
+                  onChange={(e) =>
+                    updateField("includeDigitalSignature", e.target.checked)
+                  }
+                />
+                Include Digital Signature
+              </label>
+              <p className="form-hint" style={{ marginTop: 8, marginBottom: 0 }}>
+                Enable this option to include the authorised signature image in
+                the document. Leave it unchecked for manual signing.
+              </p>
             </div>
           </section>
 

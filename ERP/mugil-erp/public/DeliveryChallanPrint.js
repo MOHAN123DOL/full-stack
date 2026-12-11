@@ -4,7 +4,14 @@
    Standalone Delivery Challan print / PDF system.
 
    Keeps the existing single-sheet .dc-sheet layout + dc-filler-row sizing.
-   Only the toolbar behaviour is upgraded.
+   Upgraded in this version:
+     - the item table is generated from a column configuration shared with
+       the React form (dynamic <colgroup>, headers, rows, filler row);
+     - Save opens a "Save Document" popup, then the native Save As picker
+       (File System Access API) with a clearly worded fallback;
+     - Print opens the browser print dialog (it no longer downloads);
+     - header / footer images are sized from their natural aspect ratio so
+       preview, PDF and print show identical logo geometry.
 
    PUBLIC API
    -------------------------------------------------------------------------
@@ -12,14 +19,12 @@
 
    PDF SAVE + STATUS CONFIRM
    -------------------------------------------------------------------------
-     Clicking "Save" or "Print / Save PDF":
-       1. Render .dc-sheet → PDF blob via html2pdf.js (lazy-loaded).
-       2. Download the PDF locally.
-       3. POST the same blob to:
-             /api/erp/delivery-challans/<dcNumber>/confirm/
-          which stores it under MEDIA/delivery_challans/ and flips the
-          DC status from DRAFT/PREVIEWED to CONFIRMED.
-       4. Toolbar status text reflects the confirmed state.
+     Save / Download PDF  ->  popup  ->  Save As  ->  PDF written locally
+     ->  the SAME blob is POSTed to
+           /api/erp/delivery-challans/<dcNumber>/confirm/
+     which stores it under MEDIA/delivery_challans/ and flips the DC status
+     from DRAFT/PREVIEWED to CONFIRMED. Opening or cancelling the popup, or
+     cancelling the Save As dialog, never calls the backend.
 
    AUTHENTICATION
    -------------------------------------------------------------------------
@@ -34,7 +39,14 @@
     logoRight: "/globe-logo.png",
     eyeDonation: "/eye-donation.png",
     bloodDonation: "/blood-donation.png",
+    signature: "/rajappa-sign.jpg",
   };
+
+  const SIGNATURE_ERROR_MESSAGE =
+    "Unable to load the digital signature. Please check the signature image or switch to manual signature mode.";
+
+  /* Set by renderDeliveryChallan(); read by prepareForCapture(). */
+  let signatureRequired = false;
 
   const COMPANY_ADDRESSES = [
     {
@@ -52,8 +64,11 @@
   ];
 
   /* =======================================================================
-     PDF / CONFIRM CONFIG
+     DOCUMENT IDENTITY (used by the Save Document popup)
      ======================================================================= */
+
+  const DOCUMENT_TYPE_LABEL = "Delivery Challan";
+  const DEFAULT_FILE_STEM = "Delivery-Challan";
 
   const CONFIRM_URL_TEMPLATE =
     "/api/erp/delivery-challans/{dcNumber}/confirm/";
@@ -67,13 +82,224 @@
   let layoutReady = Promise.resolve();
 
   /* =======================================================================
+     COLUMN CONFIGURATION
+     -----------------------------------------------------------------------
+     Mirrors the schema in Deliverychallanform.jsx. This is the PHYSICAL
+     capacity of the A4 Delivery Challan table (including Sl. No., excluding
+     the form-only Actions column). A payload may ask for fewer columns but
+     never more than this.
+     ======================================================================= */
+
+  const MAX_PRINTABLE_COLUMNS = 5;
+  const MAX_COLUMN_LABEL_LENGTH = 40;
+  const MIN_COLUMN_WIDTH = 8;
+  const MAX_COLUMN_WIDTH = 60;
+
+  const COLUMN_TYPES = ["text", "multiline", "number", "decimal", "date"];
+  const COLUMN_ALIGNMENTS = ["left", "center", "right"];
+  const CUSTOM_COLUMN_KEY_PATTERN = /^custom_[a-z0-9]{4,16}$/;
+  const COLUMN_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+  /* `printLabel` is the existing print heading (with its line breaks). It is
+     used only while the heading still equals the default form heading; once
+     the user renames a column, the typed heading is printed. */
+  const BUILTIN_COLUMNS = [
+    { id: "col-sl-no", key: "slNo", label: "SL No", printLabel: "Sl.\nNo.", type: "serial", width: 10, minWidth: 6, align: "center", required: true },
+    { id: "col-description", key: "description", label: "Description", printLabel: "DESCRIPTION", type: "text", width: 40, minWidth: 20, align: "left", required: true },
+    { id: "col-quantity", key: "quantity", label: "Quantity", printLabel: "Quantity\n(Nos.)", type: "number", width: 12, minWidth: 8, align: "center", required: true },
+    { id: "col-rate", key: "rate", label: "Rate Per Piece", printLabel: "Rate per\nPiece/Rs.", type: "decimal", width: 18, minWidth: 8, align: "center", required: true },
+    { id: "col-remarks", key: "remarks", label: "Remarks", printLabel: "Remarks", type: "text", width: 20, minWidth: 8, align: "left", required: false },
+  ];
+
+  const BUILTIN_BY_KEY = {};
+  BUILTIN_COLUMNS.forEach(function (column) {
+    BUILTIN_BY_KEY[column.key] = column;
+  });
+
+  function defaultAlignForType(type) {
+    return type === "number" || type === "decimal" || type === "date"
+      ? "center"
+      : "left";
+  }
+
+  function clampNumber(value, min, max) {
+    return Math.min(max, Math.max(min, value));
+  }
+
+  function createDefaultColumns() {
+    return BUILTIN_COLUMNS.map(function (column) {
+      return {
+        id: column.id,
+        key: column.key,
+        label: column.label,
+        printLabel: column.printLabel,
+        type: column.type,
+        width: column.width,
+        minWidth: column.minWidth,
+        align: column.align,
+        custom: false,
+      };
+    });
+  }
+
+  /* Scales widths to exactly 100% (min/max aware); Description absorbs the
+     rounding residue. Keeps the table inside the A4 printable width. */
+  function normaliseColumnWidths(columns) {
+    const mins = columns.map(function (c) { return c.minWidth; });
+    let widths = columns.map(function (c, i) {
+      return clampNumber(Number(c.width) || mins[i], mins[i], MAX_COLUMN_WIDTH);
+    });
+
+    for (let pass = 0; pass < 25; pass += 1) {
+      const total = widths.reduce(function (a, b) { return a + b; }, 0);
+      const diff = 100 - total;
+      if (Math.abs(diff) < 0.0005) break;
+
+      const movable = widths.map(function (w, i) {
+        return diff > 0 ? w < MAX_COLUMN_WIDTH : w > mins[i];
+      });
+      const base = widths.reduce(function (sum, w, i) {
+        return movable[i] ? sum + w : sum;
+      }, 0);
+      if (!base) break;
+
+      widths = widths.map(function (w, i) {
+        return movable[i]
+          ? clampNumber(w + diff * (w / base), mins[i], MAX_COLUMN_WIDTH)
+          : w;
+      });
+    }
+
+    widths = widths.map(function (w) { return Math.round(w * 100) / 100; });
+    const residual =
+      Math.round((100 - widths.reduce(function (a, b) { return a + b; }, 0)) * 100) / 100;
+
+    if (residual !== 0) {
+      let target = columns.findIndex(function (c) { return c.key === "description"; });
+      if (target < 0) target = widths.indexOf(Math.max.apply(null, widths));
+      widths[target] = Math.round((widths[target] + residual) * 100) / 100;
+    }
+
+    return columns.map(function (c, i) {
+      const copy = Object.assign({}, c);
+      copy.width = widths[i];
+      return copy;
+    });
+  }
+
+  /* Validates the column list received from the form. Returns
+     { columns } or { error }. Extra columns are never dropped silently. */
+  function resolveColumns(raw, requestedMax) {
+    const maxColumns = Math.min(
+      Number.isFinite(Number(requestedMax)) && Number(requestedMax) > 0
+        ? Math.floor(Number(requestedMax))
+        : MAX_PRINTABLE_COLUMNS,
+      MAX_PRINTABLE_COLUMNS,
+    );
+
+    if (raw === undefined || raw === null) {
+      return { columns: normaliseColumnWidths(createDefaultColumns()), maxColumns: maxColumns };
+    }
+    if (!Array.isArray(raw) || raw.length === 0) {
+      return { error: "The column configuration for this document is empty or invalid." };
+    }
+    if (raw.length > maxColumns) {
+      return {
+        error:
+          "This document has " + raw.length + " printable columns, but the " +
+          DOCUMENT_TYPE_LABEL + " supports a maximum of " + maxColumns +
+          ". Go back, open Manage Columns and remove optional columns.",
+      };
+    }
+
+    const ids = {};
+    const keys = {};
+    const columns = [];
+
+    for (let index = 0; index < raw.length; index += 1) {
+      const c = raw[index];
+      if (!c || typeof c !== "object") {
+        return { error: "Column " + (index + 1) + " is invalid." };
+      }
+
+      const key = String(c.key == null ? "" : c.key);
+      const builtin = BUILTIN_BY_KEY[key];
+      if (!builtin && !CUSTOM_COLUMN_KEY_PATTERN.test(key)) {
+        return { error: "Column " + (index + 1) + " has an invalid technical key." };
+      }
+
+      const rawId = String(c.id == null ? "" : c.id);
+      const id = COLUMN_ID_PATTERN.test(rawId) ? rawId : builtin ? builtin.id : "";
+      if (!id) return { error: "Column " + (index + 1) + " has an invalid id." };
+      if (ids[id] || keys[key]) {
+        return { error: "The column configuration contains duplicate columns." };
+      }
+      ids[id] = true;
+      keys[key] = true;
+
+      let label = String(c.label == null ? "" : c.label)
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, MAX_COLUMN_LABEL_LENGTH);
+      if (!label) {
+        if (!builtin) return { error: "Column " + (index + 1) + " has no heading." };
+        label = builtin.label;
+      }
+
+      const type = builtin ? builtin.type : c.type;
+      if (type !== "serial" && COLUMN_TYPES.indexOf(type) === -1) {
+        return { error: 'Column "' + label + '" has an unsupported data type.' };
+      }
+
+      const align =
+        COLUMN_ALIGNMENTS.indexOf(c.align) !== -1
+          ? c.align
+          : builtin ? builtin.align : defaultAlignForType(type);
+
+      const width = Number(c.width);
+
+      columns.push({
+        id: id,
+        key: key,
+        label: label,
+        printLabel: builtin && label === builtin.label ? builtin.printLabel : label,
+        type: type,
+        width: Number.isFinite(width) && width > 0 ? width : builtin ? builtin.width : 12,
+        minWidth: builtin ? builtin.minWidth : MIN_COLUMN_WIDTH,
+        align: align,
+        custom: !builtin,
+      });
+    }
+
+    const required = BUILTIN_COLUMNS.filter(function (c) { return c.required; });
+    for (let i = 0; i < required.length; i += 1) {
+      if (!keys[required[i].key]) {
+        return { error: 'The required column "' + required[i].label + '" is missing.' };
+      }
+    }
+    if (columns[0].key !== "slNo") {
+      return { error: "The serial number column must be the first column." };
+    }
+
+    return { columns: normaliseColumnWidths(columns), maxColumns: maxColumns };
+  }
+
+  /* =======================================================================
      BASIC HELPERS
      ======================================================================= */
 
+  /* Escapes text for HTML text nodes AND quoted attribute values. */
   function escapeHtml(value) {
-    const element = document.createElement("div");
-    element.textContent = value == null ? "" : String(value);
-    return element.innerHTML;
+    return String(value == null ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function isPlainObject(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
   }
 
   function formatDate(value) {
@@ -110,6 +336,10 @@
         returnable: !!customer.returnable,
       },
       items: Array.isArray(data.items) ? data.items : [],
+      columns: data.columns,
+      maxColumns: data.maxColumns,
+      /* Strictly boolean: missing / any other value means manual signing. */
+      includeDigitalSignature: data.includeDigitalSignature === true,
     };
   }
 
@@ -164,20 +394,105 @@
       </div>`;
   }
 
-  function makeItemRows(items) {
+  /* =======================================================================
+     DYNAMIC ITEM TABLE
+     -----------------------------------------------------------------------
+     Colgroup, header, rows and the filler row all come from the SAME
+     resolved column list, so counts, order, widths and alignment cannot
+     drift apart. There are no colspans: the filler row has one cell per
+     column, and this document has no subtotal rows inside the table.
+     ======================================================================= */
+
+  function itemColumnValue(item, column) {
+    if (!item || typeof item !== "object") return "";
+    if (column.custom) {
+      const bag = item.custom;
+      return isPlainObject(bag) && Object.prototype.hasOwnProperty.call(bag, column.key)
+        ? bag[column.key]
+        : "";
+    }
+    return item[column.key];
+  }
+
+  function cellText(column, value) {
+    if (value == null) return "";
+    if (column.type === "date") return formatDate(value);
+    return String(value);
+  }
+
+  function makeColgroup(columns) {
+    return (
+      "<colgroup>" +
+      columns
+        .map(function (column) {
+          return '<col style="width:' + Number(column.width).toFixed(2) + '%">';
+        })
+        .join("") +
+      "</colgroup>"
+    );
+  }
+
+  function makeHeaderRow(columns) {
+    return (
+      "<tr>" +
+      columns
+        .map(function (column) {
+          return (
+            '<th scope="col">' +
+            escapeHtml(column.printLabel).replace(/\n/g, "<br>") +
+            "</th>"
+          );
+        })
+        .join("") +
+      "</tr>"
+    );
+  }
+
+  function makeItemRows(items, columns) {
     return items
-      .map(
-        (item, index) => `
-      <tr class="dc-item-row">
-        <td class="dc-cell-center">${index + 1}</td>
-        <td>${escapeHtml(item && item.description)}</td>
-        <td class="dc-cell-center">${escapeHtml(item && item.quantity)}</td>
-        <td class="dc-cell-center">${escapeHtml(item && item.rate)}</td>
-        <td>${escapeHtml(item && item.remarks)}</td>
-      </tr>`,
-      )
+      .map(function (item, index) {
+        const cells = columns
+          .map(function (column) {
+            const classes = ["dc-cell-" + column.align];
+            if (column.type === "multiline") classes.push("dc-cell-multiline");
+
+            const text =
+              column.type === "serial"
+                ? String(index + 1)
+                : cellText(column, itemColumnValue(item, column));
+
+            return '<td class="' + classes.join(" ") + '">' + escapeHtml(text) + "</td>";
+          })
+          .join("");
+
+        return '<tr class="dc-item-row">' + cells + "</tr>";
+      })
       .join("");
   }
+
+  function makeFillerRow(columns) {
+    return (
+      '<tr class="dc-filler-row" aria-hidden="true">' +
+      columns.map(function () { return "<td></td>"; }).join("") +
+      "</tr>"
+    );
+  }
+
+  /* =======================================================================
+     IMAGES: LOADING + EXPLICIT LOGO GEOMETRY
+     -----------------------------------------------------------------------
+     html2canvas (bundled in html2pdf 0.10.1) ignores CSS object-fit, so a
+     non-square logo that is letterboxed in the browser is stretched in the
+     PDF. fitImageToBox() therefore computes the contained size from
+     naturalWidth / naturalHeight and writes it onto the <img> in mm. The
+     wrapper (a fixed CSS-variable box) centres it. Because the sizes are
+     plain inline styles, the preview, the print stylesheet and the PDF export
+     clone (a cloneNode of the sheet) all use identical geometry.
+     ======================================================================= */
+
+  const IMAGE_FIT_SELECTOR =
+    ".dc-logo-wrap img, .dc-footer-icon img, .dc-signature-space img";
+  const MM_PER_CSS_PX = 25.4 / 96;
 
   function hideBrokenAsset(event) {
     const wrapper = event.currentTarget.parentElement;
@@ -187,14 +502,52 @@
 
   function waitForImages(images) {
     return Promise.all(
-      Array.from(images).map((image) => {
-        if (image.complete) return Promise.resolve();
-        return new Promise((resolve) => {
-          image.addEventListener("load", resolve, { once: true });
-          image.addEventListener("error", resolve, { once: true });
+      Array.from(images).map(function (image) {
+        const settled = image.complete
+          ? Promise.resolve()
+          : new Promise(function (resolve) {
+              image.addEventListener("load", resolve, { once: true });
+              image.addEventListener("error", resolve, { once: true });
+            });
+
+        return settled.then(function () {
+          if (typeof image.decode === "function" && image.naturalWidth) {
+            return image.decode().catch(function () {});
+          }
+          return undefined;
         });
       }),
     );
+  }
+
+  function fitImageToBox(image) {
+    const box = image.parentElement;
+    if (!box || !image.naturalWidth || !image.naturalHeight) return;
+
+    const boxStyle = window.getComputedStyle(box);
+    const boxWidth = parseFloat(boxStyle.width);
+    const boxHeight = parseFloat(boxStyle.height);
+    if (!(boxWidth > 0) || !(boxHeight > 0)) return;
+
+    const scale = Math.min(
+      boxWidth / image.naturalWidth,
+      boxHeight / image.naturalHeight,
+    );
+
+    /* Floor to 0.001 mm so rounding can never push artwork past the box. */
+    const widthMm = Math.floor(image.naturalWidth * scale * MM_PER_CSS_PX * 1000) / 1000;
+    const heightMm = Math.floor(image.naturalHeight * scale * MM_PER_CSS_PX * 1000) / 1000;
+
+    image.style.width = widthMm + "mm";
+    image.style.height = heightMm + "mm";
+    image.style.maxWidth = "none";
+    image.style.maxHeight = "none";
+    image.style.objectFit = "fill"; /* aspect already matches: nothing to crop */
+  }
+
+  function fitAllImages(root) {
+    if (!root) return;
+    root.querySelectorAll(IMAGE_FIT_SELECTOR).forEach(fitImageToBox);
   }
 
   function setFillerHeight() {
@@ -302,52 +655,33 @@
   /* =======================================================================
      PDF BUILDER
      -----------------------------------------------------------------------
-     WHY THIS IS NOT JUST html2pdf().from(sheet)
-     -----------------------------------------------------------------------
-     EXTRA BLANK PAGE
-       html2pdf screenshots the element into one canvas and cuts that canvas
-       into strips of  Math.floor(canvas.width * 297 / 210)  pixels, one PDF
-       page per strip. The sheet is 297mm = 1122.5197 CSS px tall; html2canvas
-       rounds the canvas height UP (1123 px -> 2246 canvas px at scale 2)
-       while one strip is 2245 canvas px. That 1 px overshoot becomes a whole
-       extra PDF page containing nothing but a white sliver.
+     The live, on-screen .dc-sheet is never modified: capture happens on a
+     private clone (".dc-export-host").
 
-       Fix: for a one-page sheet html2canvas is given an explicit capture
-       size (794 x 1122.5 CSS px) so the canvas is exactly one strip tall,
-       and html2pdf's page-break pass (which can only inject padding into a
-       sheet that is already exactly one page) is switched off. If the
-       sheet is in its ".dc-sheet--overflow" state (content genuinely longer
-       than one page) the original page-break behaviour is kept, and only a
-       rounding-sized final sliver page is removed.
+     EXTRA BLANK PAGE
+       html2pdf cuts one tall canvas into A4 strips. A one-page sheet is
+       captured with an explicit height of exactly one strip and its
+       page-break pass is disabled, so no empty second page appears. An
+       overflowing sheet keeps the css/legacy page-break mode and only a
+       rounding-sized last sliver is removed.
 
      TAMIL FOOTER TEXT
-       html2canvas 1.4.1 draws text one "grapheme" at a time whenever an element
-       has a non-zero letter-spacing, and its grapheme splitter does not keep
-       Tamil vowel signs attached to their consonant. The footer tagline has
-       letter-spacing: 0.5px, so its Tamil came out scrambled (detached vowel
-       signs, dotted-circle placeholders).
+       html2canvas splits text into graphemes when letter-spacing is set and
+       breaks Tamil vowel signs. In the clone only, such text is rebuilt as
+       one <span> per grapheme cluster with the spacing as a margin.
 
-       Fix: in the export copy only, text with letter-spacing that contains
-       Tamil/Indic/Arabic/etc. is rebuilt as one inline <span> per grapheme
-       cluster, with the same spacing applied as a margin and letter-spacing
-       set to 0 on that element. Each cluster is then shaped as a whole and
-       the spacing seen in the preview is preserved.
+     LOGOS
+       Header/footer images carry explicit mm sizes written by
+       fitAllImages() before capture, and the clone copies those inline
+       styles, so the PDF uses the same geometry as the preview. The
+       object-fit replacement below is now only a fallback for any image
+       that could not be sized (for example a broken or SVG-without-size
+       asset).
 
-     LOGO POSITION
-       html2canvas 1.4.1 (bundled in html2pdf 0.10.1) does not implement
-       CSS "object-fit". The header logos use object-fit: contain inside a
-       fixed 15mm box, so in the browser a non-square logo is letterboxed and
-       centred, but in the PDF it was stretched to fill the whole box: its
-       visible artwork ended up larger and lower/higher than in the preview.
-
-       Fix: the export copy (never the live preview) swaps every image that
-       uses object-fit for a same-sized <div> with the equivalent
-       background-size / background-position, which html2canvas does render
-       correctly. Box size, flex alignment and the translateY(-50%) centring
-       are untouched, so the logos land exactly where the preview draws them.
-
-     The live, on-screen .dc-sheet is never modified: everything above is
-     done on a private clone (".dc-export-host").
+     KNOWN LIMIT
+       The PDF is a canvas slice, so table headers are not repeated on a
+       second PDF page. They do repeat in the browser print path
+       (thead is display:table-header-group).
      ======================================================================= */
 
   const PDF_RENDER_SCALE = 2;
@@ -751,21 +1085,431 @@
   }
 
   /* =======================================================================
+     FILE NAMES + SAVE AS SUPPORT
+     ======================================================================= */
+
+  function sanitizeFileStem(value) {
+    let stem = String(value == null ? "" : value)
+      .replace(/[\u0000-\u001f\u007f]/g, "")
+      .replace(/[\\/:*?"<>|]+/g, "-")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    stem = stem.replace(/\.pdf$/i, "").replace(/^[.\s]+|[.\s]+$/g, "");
+    if (stem.length > 120) stem = stem.slice(0, 120).trim();
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(stem)) stem += "-file";
+    return stem;
+  }
+
+  function canUseSavePicker() {
+    return (
+      window.isSecureContext === true &&
+      typeof window.showSaveFilePicker === "function"
+    );
+  }
+
+  /* Must be called synchronously from a click handler (see savePdfFlow). */
+  function openNativeSavePicker(filename) {
+    return window.showSaveFilePicker({
+      suggestedName: filename,
+      excludeAcceptAllOption: true,
+      types: [
+        {
+          description: "PDF document",
+          accept: { "application/pdf": [".pdf"] },
+        },
+      ],
+    });
+  }
+
+  function writeBlobToHandle(handle, blob) {
+    return handle.createWritable().then(function (writable) {
+      return writable
+        .write(blob)
+        .then(function () {
+          return writable.close();
+        })
+        .catch(function (error) {
+          return Promise.resolve(writable.abort())
+            .catch(function () {})
+            .then(function () {
+              throw error;
+            });
+        });
+    });
+  }
+
+  /* =======================================================================
+     TOASTS (screen only; outside the exported sheet)
+     ======================================================================= */
+
+  function getToastRegion() {
+    let region = document.getElementById("dc-toast-region");
+    if (!region) {
+      region = document.createElement("div");
+      region.id = "dc-toast-region";
+      region.className = "dc-toast-region";
+      region.setAttribute("data-html2canvas-ignore", "true");
+      region.setAttribute("role", "status");
+      region.setAttribute("aria-live", "polite");
+      document.body.appendChild(region);
+    }
+    return region;
+  }
+
+  function showToast(message, type, duration) {
+    const region = getToastRegion();
+    const toast = document.createElement("div");
+    toast.className = "dc-toast" + (type ? " dc-toast--" + type : "");
+
+    const text = document.createElement("span");
+    text.className = "dc-toast-text";
+    text.textContent = message;
+
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "dc-toast-close";
+    close.setAttribute("aria-label", "Dismiss notification");
+    close.textContent = "×";
+
+    toast.appendChild(text);
+    toast.appendChild(close);
+    region.appendChild(toast);
+
+    function dismiss() {
+      toast.classList.remove("is-visible");
+      window.setTimeout(function () {
+        if (toast.parentNode) toast.parentNode.removeChild(toast);
+      }, 220);
+    }
+
+    close.addEventListener("click", dismiss);
+    window.requestAnimationFrame(function () {
+      toast.classList.add("is-visible");
+    });
+    window.setTimeout(dismiss, duration || (type === "error" ? 10000 : 4500));
+  }
+
+  /* =======================================================================
+     SAVE DOCUMENT MODAL
+     -----------------------------------------------------------------------
+     Pure front-end. Opening or closing it makes no network request. The
+     config.onSaveAs(filename, setPhase) callback is invoked synchronously
+     inside the Save As click handler, so showSaveFilePicker() still runs
+     with transient user activation.
+     ======================================================================= */
+
+  const saveModal = { open: false, busy: false };
+
+  function closeSaveModal() {
+    const overlay = document.getElementById("dc-save-modal");
+    if (!overlay) {
+      saveModal.open = false;
+      return;
+    }
+
+    saveModal.open = false;
+    saveModal.busy = false;
+    overlay.removeAttribute("id"); /* lets a new popup open immediately */
+    overlay.classList.remove("is-open");
+
+    if (typeof saveModal.cleanup === "function") saveModal.cleanup();
+
+    window.setTimeout(function () {
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+    }, 220);
+
+    const toRestore = saveModal.lastFocus;
+    saveModal.lastFocus = null;
+    if (toRestore && typeof toRestore.focus === "function") toRestore.focus();
+  }
+
+  /*
+   * config = {
+   *   documentType, documentNumber, defaultStem,
+   *   onSaveAs(filename, setPhase) -> Promise<{status, ...}>,
+   *   onSaved(result)
+   * }
+   * result.status: "saved" | "cancelled" | "error" (+ message)
+   */
+  function openSaveModal(config) {
+    if (saveModal.open || document.getElementById("dc-save-modal")) return;
+
+    saveModal.open = true;
+    saveModal.busy = false;
+    saveModal.lastFocus = document.activeElement;
+
+    const overlay = document.createElement("div");
+    overlay.id = "dc-save-modal";
+    overlay.className = "dc-modal-overlay";
+    overlay.setAttribute("data-html2canvas-ignore", "true");
+    overlay.innerHTML =
+      '<div class="dc-modal" role="dialog" aria-modal="true" aria-labelledby="dc-modal-title">' +
+      '<div class="dc-modal-header">' +
+      '<h2 id="dc-modal-title">Save Document</h2>' +
+      '<button type="button" class="dc-modal-close" aria-label="Close">×</button>' +
+      "</div>" +
+      '<div class="dc-modal-body">' +
+      '<dl class="dc-modal-meta">' +
+      '<div><dt>Document type</dt><dd class="dc-modal-type"></dd></div>' +
+      '<div><dt>Document number</dt><dd class="dc-modal-number"></dd></div>' +
+      "<div><dt>File format</dt><dd>PDF (.pdf)</dd></div>" +
+      "</dl>" +
+      '<label class="dc-modal-label" for="dc-modal-filename">File name</label>' +
+      '<div class="dc-modal-filerow">' +
+      '<input id="dc-modal-filename" class="dc-modal-input" type="text" maxlength="120" autocomplete="off" spellcheck="false">' +
+      '<span class="dc-modal-ext">.pdf</span>' +
+      "</div>" +
+      '<p class="dc-modal-hint">Save As opens your browser\'s file dialog, where you choose the folder and can still change the name.</p>' +
+      '<p class="dc-modal-error" role="alert" hidden></p>' +
+      '<div class="dc-modal-progress" hidden><span class="dc-spinner" aria-hidden="true"></span><span class="dc-modal-phase"></span></div>' +
+      "</div>" +
+      '<div class="dc-modal-footer">' +
+      '<button type="button" class="dc-modal-btn dc-modal-cancel">Cancel</button>' +
+      '<button type="button" class="dc-modal-btn dc-modal-btn--primary dc-modal-saveas">Save As</button>' +
+      "</div>" +
+      "</div>";
+
+    document.body.appendChild(overlay);
+
+    const dialog = overlay.querySelector(".dc-modal");
+    const input = overlay.querySelector(".dc-modal-input");
+    const closeBtn = overlay.querySelector(".dc-modal-close");
+    const cancelBtn = overlay.querySelector(".dc-modal-cancel");
+    const saveAsBtn = overlay.querySelector(".dc-modal-saveas");
+    const errorEl = overlay.querySelector(".dc-modal-error");
+    const progressEl = overlay.querySelector(".dc-modal-progress");
+    const phaseEl = overlay.querySelector(".dc-modal-phase");
+
+    overlay.querySelector(".dc-modal-type").textContent = config.documentType;
+    overlay.querySelector(".dc-modal-number").textContent = config.documentNumber || "—";
+    input.value = config.defaultStem;
+
+    function showError(message) {
+      errorEl.textContent = message;
+      errorEl.hidden = !message;
+    }
+
+    function setPhase(text) {
+      phaseEl.textContent = text || "";
+    }
+
+    function setBusy(isBusy, phaseText) {
+      saveModal.busy = isBusy;
+      input.disabled = isBusy;
+      closeBtn.disabled = isBusy;
+      cancelBtn.disabled = isBusy;
+      saveAsBtn.disabled = isBusy;
+      saveAsBtn.textContent = isBusy ? "Saving…" : "Save As";
+      progressEl.hidden = !isBusy;
+      dialog.setAttribute("aria-busy", isBusy ? "true" : "false");
+      setPhase(isBusy ? phaseText : "");
+    }
+
+    function requestClose() {
+      if (saveModal.busy) return;
+      closeSaveModal();
+    }
+
+    function onKeyDown(event) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        requestClose();
+        return;
+      }
+
+      if (event.key === "Tab") {
+        const focusable = Array.from(
+          dialog.querySelectorAll("button, input"),
+        ).filter(function (element) {
+          return !element.disabled && !element.hidden;
+        });
+        if (!focusable.length) {
+          event.preventDefault();
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    }
+
+    document.addEventListener("keydown", onKeyDown);
+    saveModal.cleanup = function () {
+      document.removeEventListener("keydown", onKeyDown);
+      saveModal.cleanup = null;
+    };
+
+    closeBtn.addEventListener("click", requestClose);
+    cancelBtn.addEventListener("click", requestClose);
+
+    input.addEventListener("keydown", function (event) {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        saveAsBtn.click();
+      }
+    });
+
+    saveAsBtn.addEventListener("click", function () {
+      if (saveModal.busy) return;
+
+      const stem = sanitizeFileStem(input.value);
+      if (!stem) {
+        showError("Enter a file name.");
+        input.focus();
+        return;
+      }
+
+      input.value = stem;
+      showError("");
+      setBusy(true, "Choose where to save the file…");
+
+      let pending;
+      try {
+        /* Synchronous call: the native picker opens inside this click. */
+        pending = Promise.resolve(config.onSaveAs(stem + ".pdf", setPhase));
+      } catch (error) {
+        pending = Promise.reject(error);
+      }
+
+      pending
+        .then(function (result) {
+          if (!saveModal.open) return;
+
+          if (result && result.status === "saved") {
+            closeSaveModal();
+            config.onSaved(result);
+            return;
+          }
+
+          setBusy(false);
+          if (result && result.status === "error") {
+            showError(result.message || "The PDF could not be saved.");
+          }
+          /* "cancelled": stay open, no message. */
+        })
+        .catch(function (error) {
+          if (!saveModal.open) return;
+          setBusy(false);
+          showError(
+            "The PDF could not be saved: " +
+              (error && error.message ? error.message : "unknown error"),
+          );
+        });
+    });
+
+    window.requestAnimationFrame(function () {
+      overlay.classList.add("is-open");
+    });
+    input.focus();
+    input.select();
+  }
+
+  /* =======================================================================
+     CAPTURE PREPARATION
+     ======================================================================= */
+
+  /* Waits for fonts, images and layout, re-applies logo geometry and the
+     filler height so both PDF export and printing start from a settled page. */
+  function prepareForCapture() {
+    const fontsReady =
+      document.fonts && document.fonts.ready
+        ? document.fonts.ready.catch(function () {})
+        : Promise.resolve();
+
+    return Promise.all([layoutReady.catch(function () {}), fontsReady])
+      .then(function () {
+        return container
+          ? waitForImages(container.querySelectorAll("img"))
+          : undefined;
+      })
+      .then(function () {
+        /* Never produce an unsigned document in digital-signature mode. */
+        if (signatureProblem()) throw new Error(SIGNATURE_ERROR_MESSAGE);
+        fitAllImages(container);
+        setFillerHeight();
+      });
+  }
+
+  /* =======================================================================
      RENDER
      ======================================================================= */
+
+  /* True when digital-signature mode is on but its image is not usable. */
+  function signatureProblem() {
+    if (!signatureRequired || !container) return false;
+    const image = container.querySelector(".dc-signature-space img");
+    return !image || !image.complete || !image.naturalWidth;
+  }
+
+  function renderErrorState(message, onRetry) {
+    container.innerHTML =
+      '<div class="dc-print-controls" aria-label="Document actions" data-html2canvas-ignore="true">' +
+      '<button type="button" class="dc-back-button">Back</button>' +
+      (onRetry ? '<button type="button" class="dc-save-button dc-retry-load-button">Retry</button>' : "") +
+      "</div>" +
+      '<div class="dc-empty-state" role="alert"><h1>' +
+      escapeHtml(DOCUMENT_TYPE_LABEL) +
+      "</h1><p>" +
+      escapeHtml(message) +
+      "</p></div>";
+
+    const back = container.querySelector(".dc-back-button");
+    if (back) back.addEventListener("click", function () { window.history.back(); });
+
+    const retry = container.querySelector(".dc-retry-load-button");
+    if (retry && onRetry) retry.addEventListener("click", onRetry);
+  }
+
+  let signatureCacheBust = 0;
 
   function renderDeliveryChallan(input) {
     if (!container) return;
 
+    closeSaveModal();
+
     const data = normaliseData(input);
+    signatureRequired = data.includeDigitalSignature;
+
+    const signatureSrc =
+      ASSETS.signature + (signatureCacheBust ? "?r=" + signatureCacheBust : "");
+    const signatureHtml = data.includeDigitalSignature
+      ? '<img src="' + signatureSrc + '" alt="Authorised signature">'
+      : "";
     const customer = data.customer;
 
+    const resolved = resolveColumns(data.columns, data.maxColumns);
+    if (resolved.error) {
+      renderErrorState(resolved.error);
+      return;
+    }
+    const columns = resolved.columns;
+
+    const company =
+      COMPANY_ADDRESSES.find(function (address) {
+        return address.id === data.companyAddressId;
+      }) || COMPANY_ADDRESSES[0];
+
+    /* "Unit 1:" / "Unit 2:" label from the existing address record. Only the
+       label is added; the address text is printed exactly as stored, and the
+       label is skipped if the text already starts with one. */
+    const unitLabelHtml = /^\s*unit\s*\d/i.test(company.address)
+      ? ""
+      : '<span class="dc-company-unit">' + escapeHtml(company.label) + ":</span> ";
+
     container.innerHTML = `
-  <div class="dc-print-controls" aria-label="Print controls">
+  <div class="dc-print-controls" aria-label="Document actions" data-html2canvas-ignore="true">
     <span class="dc-status" aria-live="polite"></span>
-    <button type="button" class="dc-save-button">Save</button>
     <button type="button" class="dc-back-button">Back</button>
-    <button type="button" class="dc-print-button">Print / Save PDF</button>
+    <button type="button" class="dc-retry-button" hidden>Retry confirmation</button>
+    <button type="button" class="dc-save-button">Save / Download PDF</button>
+    <button type="button" class="dc-print-button">Print</button>
   </div>
       <article class="dc-sheet" aria-label="Delivery Challan">
         <header class="dc-header">
@@ -785,33 +1529,19 @@
 <div class="dc-brand">
 
   <span class="dc-logo-wrap dc-logo-wrap--left">
-    <img
-      src="/mugil-logo.png"
-      alt="Mugil Engineering Industry"
-      style="width:90px;height:90px;object-fit:contain;"
-    >
+    <img src="${ASSETS.logo}" alt="Mugil Engineering Industry">
   </span>
 
   <div class="dc-brand-copy">
     <div class="dc-company-name">MUGIL ENGINEERING INDUSTRY</div>
 
     <div class="dc-company-address">
-      Works: ${escapeHtml(
-        (
-          COMPANY_ADDRESSES.find(
-            (address) => address.id === data.companyAddressId,
-          ) || COMPANY_ADDRESSES[0]
-        ).address,
-      )}
+      Works: ${unitLabelHtml}${escapeHtml(company.address)}
     </div>
   </div>
 
   <span class="dc-logo-wrap dc-logo-wrap--right">
-    <img
-      src="/globe-logo.png"
-      alt="MEI"
-      style="width:90px;height:90px;object-fit:contain;"
-    >
+    <img src="${ASSETS.logoRight}" alt="MEI">
   </span>
 
 </div>
@@ -858,19 +1588,13 @@
         </section>
 
         <table class="dc-items">
-          <colgroup><col><col><col><col><col></colgroup>
+          ${makeColgroup(columns)}
           <thead>
-            <tr>
-              <th>Sl.<br>No.</th>
-              <th>DESCRIPTION</th>
-              <th>Quantity<br>(Nos.)</th>
-              <th>Rate per<br>Piece/Rs.</th>
-              <th>Remarks</th>
-            </tr>
+            ${makeHeaderRow(columns)}
           </thead>
           <tbody>
-            ${makeItemRows(data.items)}
-            <tr class="dc-filler-row" aria-hidden="true"><td></td><td></td><td></td><td></td><td></td></tr>
+            ${makeItemRows(data.items, columns)}
+            ${makeFillerRow(columns)}
           </tbody>
         </table>
 
@@ -884,7 +1608,7 @@
           <section class="dc-signature">
             <div class="dc-signature-company">For Mugil Engineering Industry</div>
             <div class="dc-signature-block">
-              <div class="dc-signature-space"></div>
+              <div class="dc-signature-space">${signatureHtml}</div>
               <div class="dc-signature-label">Signature</div>
               
             </div>
@@ -911,99 +1635,251 @@
     const saveBtn = container.querySelector(".dc-save-button");
     const backBtn = container.querySelector(".dc-back-button");
     const printBtn = container.querySelector(".dc-print-button");
+    const retryBtn = container.querySelector(".dc-retry-button");
     const sheetEl = container.querySelector(".dc-sheet");
 
-    backBtn.addEventListener("click", () => window.history.back());
+    const baseStatusText = DOCUMENT_TYPE_LABEL + " " + (data.dcNumber || "");
+    /* Server-side file name is unchanged from the previous version. */
+    const uploadFilename = "MEI-" + data.dcNumber + ".pdf";
 
-    /* ---- Save / Print → PDF + download + confirm ---- */
-
-    let pdfBusy = false;
-
-    const baseStatusText = `Delivery Challan ${data.dcNumber || ""}`;
+    let pdfBusy = false; /* PDF generation / file writing in progress */
+    let confirming = false; /* backend confirmation request in flight */
+    let pendingConfirmBlob = null; /* saved locally, not yet confirmed */
 
     function setStatus(text) {
       if (statusEl) statusEl.textContent = text;
     }
 
-    function handleSaveAndConfirm() {
-      if (pdfBusy) return;
+    function updateButtons() {
+      const disabled = pdfBusy || confirming;
+      saveBtn.disabled = disabled;
+      printBtn.disabled = disabled;
+      retryBtn.disabled = disabled;
+    }
+
+    function errorMessage(error) {
+      return error && error.message ? error.message : "Unknown error.";
+    }
+
+    backBtn.addEventListener("click", function () {
+      window.history.back();
+    });
+
+    function generatePdf(filename) {
+      return prepareForCapture().then(function () {
+        return buildPdfBlob(sheetEl, filename);
+      });
+    }
+
+    /* ---- Backend confirmation (separate from local saving) ---- */
+
+    function confirmOnServer(blob) {
+      if (confirming) return Promise.resolve();
+
+      confirming = true;
+      updateButtons();
+      setStatus("PDF saved locally. Uploading & confirming…");
+
+      return postPdfToBackend(data.dcNumber, blob, uploadFilename)
+        .then(function () {
+          pendingConfirmBlob = null;
+          retryBtn.hidden = true;
+          setStatus("Confirmed ✓ — PDF saved locally and confirmed on the server");
+          showToast("Delivery Challan confirmed on the server.", "success");
+        })
+        .catch(function (error) {
+          console.error("[DeliveryChallanPrint] Confirmation failed:", error);
+          pendingConfirmBlob = blob;
+          retryBtn.hidden = false;
+          setStatus("PDF saved locally — server confirmation FAILED");
+          showToast(
+            "The PDF was saved on your device, but the Delivery Challan could not be confirmed on the server. " +
+              errorMessage(error) +
+              " Use “Retry confirmation”.",
+            "error",
+          );
+        })
+        .then(function () {
+          confirming = false;
+          updateButtons();
+        });
+    }
+
+    retryBtn.addEventListener("click", function () {
+      if (pendingConfirmBlob) confirmOnServer(pendingConfirmBlob);
+    });
+
+    /* ---- Save As flow (called from the popup's Save As click) ---- */
+
+    /*
+     * IMPORTANT: no `await` / asynchronous work may run before the picker is
+     * opened, otherwise the click's transient user activation can expire
+     * during PDF generation. The picker is therefore the first thing called.
+     * A new picker is opened on every save; no handle is ever reused.
+     */
+    function savePdfFlow(filename, setPhase) {
+      if (pdfBusy) return Promise.resolve({ status: "cancelled" });
+
+      pdfBusy = true;
+      updateButtons();
+
+      let pickerPromise = Promise.resolve(null);
+      if (canUseSavePicker()) {
+        try {
+          pickerPromise = openNativeSavePicker(filename);
+        } catch (error) {
+          pickerPromise = Promise.reject(error);
+        }
+      }
+
+      let handle = null;
+      let usedFallback = !canUseSavePicker();
+
+      return pickerPromise
+        .then(
+          function (pickedHandle) {
+            handle = pickedHandle;
+          },
+          function (error) {
+            if (error && error.name === "AbortError") {
+              const cancelled = new Error("cancelled");
+              cancelled.isCancel = true;
+              throw cancelled;
+            }
+            /* SecurityError (iframe), NotAllowedError, ... -> fallback. */
+            console.warn("[DeliveryChallanPrint] Save picker unavailable:", error);
+            usedFallback = true;
+          },
+        )
+        .then(function () {
+          setPhase("Generating PDF…");
+          setStatus("Generating PDF…");
+          return generatePdf(filename);
+        })
+        .then(function (blob) {
+          if (handle) {
+            setPhase("Saving file…");
+            return writeBlobToHandle(handle, blob).then(function () {
+              return { status: "saved", mode: "picker", name: handle.name || filename, blob: blob };
+            });
+          }
+
+          /* Fallback: the browser decides where the download goes. */
+          downloadBlob(blob, filename);
+          return { status: "saved", mode: "download", name: filename, blob: blob, fallback: usedFallback };
+        })
+        .catch(function (error) {
+          if (error && error.isCancel) {
+            setStatus(baseStatusText);
+            return { status: "cancelled" };
+          }
+
+          console.error("[DeliveryChallanPrint] PDF save failed:", error);
+          setStatus("Save failed");
+          return {
+            status: "error",
+            message:
+              "The PDF could not be created or written: " +
+              errorMessage(error) +
+              (handle
+                ? " An empty file may have been created at the location you chose; you can delete it."
+                : ""),
+          };
+        })
+        .then(function (result) {
+          pdfBusy = false;
+          updateButtons();
+          return result;
+        });
+    }
+
+    function handleSaved(result) {
+      if (result.mode === "picker") {
+        showToast("PDF saved successfully.", "success");
+        setStatus("PDF saved: " + result.name);
+      } else {
+        showToast(
+          "PDF download started. This browser cannot show a Save As dialog for websites, so it chooses the destination (usually your Downloads folder).",
+          "success",
+          9000,
+        );
+        setStatus("PDF download started (browser-controlled location)");
+      }
+
+      /* Upload the very same Blob that was just saved locally. */
+      confirmOnServer(result.blob);
+    }
+
+    saveBtn.addEventListener("click", function () {
+      if (pdfBusy || confirming) return;
 
       if (!data.dcNumber) {
         setStatus("Save failed (missing DC number)");
-        window.alert(
+        showToast(
           "Cannot save the PDF: Delivery Challan number is missing.",
+          "error",
         );
         return;
       }
 
-      pdfBusy = true;
+      openSaveModal({
+        documentType: DOCUMENT_TYPE_LABEL,
+        documentNumber: data.dcNumber,
+        defaultStem: sanitizeFileStem(data.dcNumber) || DEFAULT_FILE_STEM,
+        onSaveAs: savePdfFlow,
+        onSaved: handleSaved,
+      });
+    });
 
-      const filename = "MEI-" + data.dcNumber + ".pdf";
+    /* ---- Print: the browser's own print dialog ---- */
 
-      setStatus("Generating PDF…");
+    printBtn.addEventListener("click", function () {
+      if (pdfBusy || confirming) return;
 
-      // Make sure the filler-row sizing / images are settled before capture.
-      layoutReady
-        .catch(function () {
-          /* swallow — we still want to try the PDF */
-        })
-        .then(function () {
-          return buildPdfBlob(sheetEl, filename);
-        })
-        .then(function (blob) {
-          // 1. Local download — same user-visible behaviour as PO/Quotation.
-          downloadBlob(blob, filename);
-
-          setStatus("Uploading & confirming…");
-
-          // 2. Upload + confirm on the backend.
-          return postPdfToBackend(data.dcNumber, blob, filename);
-        })
-        .then(function () {
-          setStatus("Confirmed ✓  (PDF saved)");
-        })
-        .catch(function (error) {
-          console.error(
-            "[DeliveryChallanPrint] Save / confirm failed:",
-            error,
-          );
-
-          setStatus("Save failed");
-
-          window.alert(
-            "The PDF was downloaded locally, but the Delivery Challan could not be confirmed on the server.\n\n" +
-              (error && error.message ? error.message : "Unknown error."),
-          );
-        })
-        .then(function () {
-          pdfBusy = false;
-        });
-    }
-
-    // saveBtn.addEventListener("click", handleSaveAndConfirm);
-    printBtn.addEventListener("click", handleSaveAndConfirm);
+      setStatus("Preparing print…");
+      prepareForCapture().then(
+        function () {
+          setStatus(baseStatusText);
+          window.print();
+        },
+        function (error) {
+          setStatus(baseStatusText);
+          showToast(errorMessage(error), "error");
+        },
+      );
+    });
 
     /* ---- Image error handling ---- */
 
-    container.querySelectorAll("img").forEach((image) => {
+    /* A broken signature must never be silently hidden (see below). */
+    container.querySelectorAll("img").forEach(function (image) {
+      if (image.closest(".dc-signature-space")) return;
       image.addEventListener("error", hideBrokenAsset, { once: true });
     });
 
     /* ---- Filler height / layout settle ---- */
 
-    // The first calculation prevents a fast Print click using the 1px fallback.
+    // The first calculation prevents a fast click using the 1px fallback.
     setFillerHeight();
 
     layoutReady = waitForImages(container.querySelectorAll("img")).then(
-      () => {
-        return new Promise((resolve) =>
-          requestAnimationFrame(() =>
-            requestAnimationFrame(() => {
+      function () {
+        if (signatureProblem()) {
+          signatureCacheBust = Date.now(); /* a Retry bypasses a cached failure */
+          renderErrorState(SIGNATURE_ERROR_MESSAGE, function () {
+            renderDeliveryChallan(input);
+          });
+          return undefined;
+        }
+        fitAllImages(container);
+        return new Promise(function (resolve) {
+          requestAnimationFrame(function () {
+            requestAnimationFrame(function () {
               setFillerHeight();
               resolve();
-            }),
-          ),
-        );
+            });
+          });
+        });
       },
     );
 

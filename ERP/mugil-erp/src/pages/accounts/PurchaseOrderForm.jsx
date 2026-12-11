@@ -314,6 +314,8 @@ const buildFreshData = () => {
 
   return {
     ...fresh,
+    // Manual signature is the default for every new / reset document.
+    includeDigitalSignature: false,
     items: normalizePOItems(fresh?.items || []),
     vendor: normalizeVendor(fresh?.vendor),
     signatures: {
@@ -562,6 +564,9 @@ export default function PurchaseOrderForm() {
       delivery: { ...prev.delivery, ...(documentData.delivery || {}) },
       payment: { ...prev.payment, ...(documentData.payment || {}) },
       signatures: { ...prev.signatures, ...(documentData.signatures || {}) },
+      // The signature choice is not stored by the backend, so existing
+      // documents always open in manual signature mode.
+      includeDigitalSignature: false,
       poNumber: reportNumber || documentData.poNumber || prev.poNumber,
     }));
 
@@ -1345,6 +1350,10 @@ export default function PurchaseOrderForm() {
     try {
       setSubmitting(true);
 
+      // Signature preference is a frontend-session option only; it is not
+      // sent to the backend.
+      const { includeDigitalSignature, ...backendData } = data;
+
       const payload = {
         po_number: poNumber,
         po_date: data.poDate || null,
@@ -1383,7 +1392,7 @@ export default function PurchaseOrderForm() {
         signatures: data.signatures || {},
 
         document_data: {
-          ...data,
+          ...backendData,
           items: normalizePOItems(data.items || [], {
             migrateLegacyAmount: false,
           }).map((item) => ({
@@ -1427,6 +1436,7 @@ export default function PurchaseOrderForm() {
         ...data,
         poNumber: confirmedPoNumber,
         includeAmountDetails,
+        includeDigitalSignature: data.includeDigitalSignature === true,
       };
 
       setData(previewData);
@@ -2267,6 +2277,33 @@ export default function PurchaseOrderForm() {
                   }
                 />
               </label>
+            </div>
+          </section>
+
+          {/* 11 SIGNATURE SETTINGS */}
+          <section className="po-card">
+            <div className="po-card__header">
+              <div className="po-card__heading">
+                <h3>Signature Settings</h3>
+              </div>
+            </div>
+
+            <div className="po-card__body" style={{ gap: 6 }}>
+              <label className="po-amount-toggle">
+                <input
+                  type="checkbox"
+                  checked={data.includeDigitalSignature === true}
+                  onChange={(e) =>
+                    set("includeDigitalSignature", e.target.checked)
+                  }
+                />
+                <span>Include Digital Signature</span>
+              </label>
+
+              <span className="po-card__hint">
+                Enable this option to include the authorised signature image
+                in the document. Leave it unchecked for manual signing.
+              </span>
             </div>
           </section>
 

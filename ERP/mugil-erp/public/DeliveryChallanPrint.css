@@ -9,6 +9,19 @@
   --dc-red-line: 2px solid #cc0000;
   --dc-page-width: 210mm;
   --dc-page-height: 297mm;
+  /* Shared logo / icon geometry: used by the live preview, the print
+     stylesheet and the PDF export clone (JS reads the wrapper box). */
+  --dc-logo-box: 15mm;
+  --dc-footer-icon-w: 15mm;
+  --dc-footer-icon-h: 8.5mm;
+  /* Signature layout box (not a stretch size; the image is contained in it). */
+  --dc-sign-w: 160px;
+  --dc-sign-h: 100px;
+  /* Bottom geometry. The donation row is lowered by --dc-donation-shift and
+     the page's bottom padding is reduced by about the same amount, so the
+     row ends roughly 2.5 mm above the A4 edge. Tune these two together. */
+  --dc-sheet-pad-bottom: 1.4mm;
+  --dc-donation-shift: 3.5mm;
 }
 
 * { box-sizing: border-box; } 
@@ -70,7 +83,7 @@ body {
   width: var(--dc-page-width);
   height: var(--dc-page-height);
   min-height: var(--dc-page-height);
-  padding: 5mm 6.5mm 4.5mm;
+  padding: 5mm 6.5mm var(--dc-sheet-pad-bottom);
   overflow: hidden;
   background: #fff;
 }
@@ -119,41 +132,36 @@ body {
   text-align: center;
 }
 
-/* Header logos */
+/* Header logos: the ONLY definition of the logo box. The wrapper is a fixed
+   --dc-logo-box square. DeliveryChallanPrint.js sizes each <img> explicitly
+   (in mm) from its natural aspect ratio so the artwork is contained and
+   centred without relying on object-fit, which html2canvas ignores. The
+   vertical centring uses a negative margin instead of a CSS transform. */
 .dc-logo-wrap {
   position: absolute;
   top: 50%;
-  transform: translateY(-50%);
-
-  width: 15mm;
-  height: 15mm;
-
+  margin-top: calc(var(--dc-logo-box) / -2);
+  width: var(--dc-logo-box);
+  height: var(--dc-logo-box);
   display: flex;
   align-items: center;
+  justify-content: center;
+  overflow: visible;
 }
 
-/* LEFT LOGO */
-.dc-logo-wrap:first-child {
-  left: 1mm;
-  justify-content: flex-start;
-}
-
-/* RIGHT LOGO */
-.dc-logo-wrap:last-child {
-  right: 3mm;
-  justify-content: flex-end;
-}
+.dc-logo-wrap--left { left: 1mm; }
+.dc-logo-wrap--right { right: 3mm; }
 
 .dc-logo-wrap img {
   display: block;
-  width: 15mm;
-  height: 15mm;
+  flex: 0 0 auto;
+  width: auto;
+  height: auto;
+  max-width: var(--dc-logo-box);
+  max-height: var(--dc-logo-box);
   object-fit: contain;
 }
 
-.dc-logo-wrap.is-missing {
-  visibility: hidden;
-}
 .dc-logo-wrap.is-missing { visibility: hidden; }
 
 .dc-brand-copy { text-align: center; }
@@ -189,10 +197,20 @@ body {
 .dc-to-label,
 .dc-ms-label { font-size: 9.3pt; }
 
+/* Only the "To" heading is bold; everything under it is normal weight. */
+.dc-to-label { font-weight: 700; }
+.dc-ms-label,
+.dc-customer,
+.dc-customer-address,
+.dc-customer-extra { font-weight: 400; }
+
+/* Unit label in the company address line. */
+.dc-company-unit { font-weight: 700; }
+
 .dc-ms-line {
   display: grid;
-  grid-template-columns: 11mm minmax(0, 1fr);
-  gap: 0.8mm;
+  grid-template-columns: max-content minmax(0, 1fr); /* "M/s." takes only its own width */
+  gap: 1.5mm;
   align-items: baseline;
   margin-top: 0.85mm;
 }
@@ -200,7 +218,7 @@ body {
 .dc-customer-name {
   overflow-wrap: anywhere;
   font-size: 10.2pt;
-  font-weight: 700;
+  font-weight: 400;
 }
 
 .dc-customer-address {
@@ -322,7 +340,10 @@ body {
 
 
 
-/* Five physical columns; one filler row has five cells, never a colspan. */
+/* The number of physical columns and their widths come from the column
+   configuration: DeliveryChallanPrint.js writes <colgroup> with percentage
+   widths that always total 100%, and every row (including the filler row)
+   gets one cell per column, never a colspan. */
 .dc-items {
   width: 100%;
   flex: 0 0 auto;
@@ -330,12 +351,6 @@ body {
   table-layout: fixed;
   color: var(--dc-ink);
 }
-
-.dc-items col:nth-child(1) { width: 10%; }
-.dc-items col:nth-child(2) { width: 40%; }
-.dc-items col:nth-child(3) { width: 12%; }
-.dc-items col:nth-child(4) { width: 18%; }
-.dc-items col:nth-child(5) { width: 20%; }
 
 .dc-items thead { display: table-header-group; }
 
@@ -369,7 +384,10 @@ body {
   line-height: 1.18;
 }
 
+.dc-cell-left { text-align: left; }
 .dc-cell-center { text-align: center; }
+.dc-cell-right { text-align: right; }
+.dc-cell-multiline { white-space: pre-line; }
 
 .dc-item-row,
 .dc-filler-row {
@@ -407,13 +425,18 @@ body {
   font-weight: 700;
 }
 
+/* Closing / signature section: compact, on the RIGHT side as in the original
+   challan, kept on one page.
+   The signature box is the same size in manual and digital mode, so the
+   layout never shifts when the option is toggled. No underline or rule. */
 .dc-signature {
-    position: relative;
-    width: 100%;
-    min-height: 70px;
-    box-sizing: border-box;
-    padding: 8px 0 4px;
-    overflow: visible;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 1mm 0 0;
+  text-align: right;
+  overflow: visible;
+  break-inside: avoid;
+  page-break-inside: avoid;
 }
 
 /* RED LINE - The line you wanted */
@@ -425,69 +448,55 @@ body {
 }
 
 .dc-signature-company {
-    text-align: right;
-    padding-right: 18px;
-    font-family: "Times New Roman", Times, serif;
-    font-size: 11pt;
-    font-weight: 700;
-    font-style: italic;
-    margin-bottom: 18px;
-}
-
-.dc-signature-block {
-    position: relative;
-    width: 100%;
-    min-height: 35px;
-}
-
-.dc-signature-space {
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: 0;
-    border-bottom: 1px dotted #333;
-    height: 1px;
-}
-
-.dc-signature-label {
-    position: absolute;
-    right: 25px;
-    top: 8px;
-    font-family: "Times New Roman", Times, serif;
-    font-size: 10pt;
-    font-weight: 600;
-}
-
-.dc-prepared-by {
-    position: absolute;
-    right: 25px;
-    top: 24px;
-    font-family: "Times New Roman", Times, serif;
-    font-size: 9pt;
-    text-transform: uppercase;
-}
-
-.dc-authorization {
-    width: 100%;
-    box-sizing: border-box;
-    overflow: visible;
-}
-
-.dc-signature-company {
-  align-self: start;
-  justify-self: end;
-  padding: 1.5mm 6mm 0 0;
+  margin: 0;
+  padding: 0 6mm 0 0; /* same right edge as the signature box below */
+  text-align: right;
+  font-family: "Times New Roman", Times, serif;
   font-size: 10pt;
   font-style: italic;
   font-weight: 700;
+  line-height: 1.15;
 }
 
-.dc-signature-block { text-align: center; }
+.dc-signature-block {
+  width: var(--dc-sign-w);
+  margin: 0 6mm 0 auto; /* pushes the compact box to the right */
+  padding: 0;
+  text-align: center;
+}
 
-.dc-signature-space { height: 11mm; }
+.dc-signature-space {
+  width: var(--dc-sign-w);
+  height: var(--dc-sign-h);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: visible;
+}
+
+.dc-signature-space img {
+  display: block;
+  flex: 0 0 auto;
+  width: auto;
+  height: auto;
+  max-width: var(--dc-sign-w);
+  max-height: var(--dc-sign-h);
+  object-fit: contain; /* fallback only: JS sets explicit mm sizes */
+  border: 0;
+  box-shadow: none;
+  filter: none;
+}
 
 .dc-signature-label {
-  margin-top: 0.9mm;
+  width: var(--dc-sign-w);
+  margin: 0.5mm 0 0;
+  text-align: center;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+  font-family: "Times New Roman", Times, serif;
   font-size: 9.5pt;
   font-weight: 700;
 }
@@ -504,9 +513,10 @@ body {
   grid-template-columns: 25mm auto 25mm;
   flex: 0 0 auto;
   align-items: center;
+  align-content: end; /* donation row sits at the bottom of the footer */
   justify-content: center;
-  min-height: 12.5mm;
-  padding: 1.5mm 5mm 0;
+  min-height: calc(12.5mm + var(--dc-donation-shift));
+  padding: 1.5mm 5mm 0.8mm;
   border-bottom: var(--dc-rule);
   text-align: center;
 }
@@ -516,14 +526,17 @@ body {
   align-items: center;
   justify-content: center;
   justify-self: center;
-  width: 15mm;
-  height: 8.5mm;
+  width: var(--dc-footer-icon-w);
+  height: var(--dc-footer-icon-h);
 }
 
 .dc-footer-icon img {
   display: block;
-  max-width: 100%;
-  max-height: 100%;
+  flex: 0 0 auto;
+  width: auto;
+  height: auto;
+  max-width: var(--dc-footer-icon-w);
+  max-height: var(--dc-footer-icon-h);
   object-fit: contain;
 }
 
@@ -592,21 +605,6 @@ body {
   overflow: visible;
 }
 
-.dc-logo-wrap {
-  width: 15mm;
-  height: 15mm;
-  max-width: 15mm;
-  max-height: 15mm;
-}
-
-.dc-logo-wrap img {
-  width: 15mm !important;
-  height: 15mm !important;
-  max-width: 15mm;
-  max-height: 15mm;
-  object-fit: contain;
-}
-
 /* Give the customer and reference sections consistent top spacing. */
 .dc-customer {
   padding-top: 2mm;
@@ -629,4 +627,305 @@ body {
 
 .dc-reference-row > .dc-reference-entry:last-child .dc-reference-value {
   white-space: nowrap;
+}
+
+/* =========================================================================
+   TOOLBAR (screen only)
+   ========================================================================= */
+
+[hidden] { display: none !important; }
+
+.dc-print-controls {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.dc-status {
+  margin-right: 6px;
+  color: #334155;
+  font-size: 13px;
+}
+
+.dc-print-controls button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.dc-print-controls .dc-retry-button {
+  border-color: #b45309;
+  color: #92400e;
+  background: #fffbeb;
+}
+
+/* =========================================================================
+   SAVE DOCUMENT MODAL + TOASTS
+   Created by DeliveryChallanPrint.js, appended to <body> (outside the
+   .dc-sheet that is exported), flagged data-html2canvas-ignore and hidden
+   in every print path below.
+   ========================================================================= */
+
+.dc-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(15, 23, 42, 0.55);
+  overscroll-behavior: contain;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+}
+
+.dc-modal-overlay.is-open { opacity: 1; }
+
+.dc-modal {
+  width: min(460px, 100%);
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  background: #ffffff;
+  color: #1e293b;
+  border-radius: 12px;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.3);
+  transform: translateY(14px) scale(0.98);
+  transition: transform 0.2s ease;
+}
+
+.dc-modal-overlay.is-open .dc-modal { transform: none; }
+
+.dc-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 20px;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.dc-modal-header h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.dc-modal-close {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #475569;
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+}
+.dc-modal-close:hover:not(:disabled) { background: #f1f5f9; }
+.dc-modal-close:disabled { opacity: 0.4; cursor: not-allowed; }
+
+.dc-modal-body { padding: 16px 20px 6px; }
+
+.dc-modal-meta {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 16px;
+  margin: 0 0 16px;
+}
+.dc-modal-meta div:last-child { grid-column: 1 / -1; }
+.dc-modal-meta dt {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #64748b;
+}
+.dc-modal-meta dd {
+  margin: 2px 0 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: #0f172a;
+  overflow-wrap: anywhere;
+}
+
+.dc-modal-label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #334155;
+}
+
+.dc-modal-filerow { display: flex; align-items: stretch; }
+
+.dc-modal-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 10px 14px;
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+  color: #1e293b;
+  background: #ffffff;
+  border: 1px solid #dce2ea;
+  border-right: 0;
+  border-radius: 8px 0 0 8px;
+  outline: none;
+}
+.dc-modal-input:focus {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+}
+.dc-modal-input:disabled { background: #f1f5f9; color: #64748b; }
+
+.dc-modal-ext {
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  font-size: 14px;
+  color: #475569;
+  background: #f1f5f9;
+  border: 1px solid #dce2ea;
+  border-radius: 0 8px 8px 0;
+}
+
+.dc-modal-hint {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: #64748b;
+}
+
+.dc-modal-error {
+  margin: 12px 0 0;
+  padding: 8px 12px;
+  border: 1px solid #fecaca;
+  border-radius: 8px;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-size: 13px;
+}
+
+.dc-modal-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  font-size: 13px;
+  color: #334155;
+}
+
+.dc-spinner {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  border: 2px solid #cbd5e1;
+  border-top-color: #2563eb;
+  border-radius: 50%;
+  animation: dc-spin 0.8s linear infinite;
+}
+@keyframes dc-spin { to { transform: rotate(360deg); } }
+
+.dc-modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 14px 20px 18px;
+}
+
+.dc-modal-btn {
+  padding: 9px 18px;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.4;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #1e293b;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.dc-modal-btn:hover:not(:disabled) { background: #f1f5f9; }
+.dc-modal-btn:focus-visible,
+.dc-modal-close:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+.dc-modal-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+
+.dc-modal-btn--primary {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+.dc-modal-btn--primary:hover:not(:disabled) {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+}
+
+.dc-toast-region {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 100001;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(380px, calc(100vw - 32px));
+  pointer-events: none;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+}
+
+.dc-toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #0f172a;
+  color: #ffffff;
+  font-size: 14px;
+  line-height: 1.4;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.3);
+  pointer-events: auto;
+  opacity: 0;
+  transform: translateY(-8px);
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+.dc-toast.is-visible { opacity: 1; transform: none; }
+.dc-toast--success { background: #166534; }
+.dc-toast--error { background: #991b1b; }
+.dc-toast-text { flex: 1 1 auto; overflow-wrap: anywhere; }
+.dc-toast-close {
+  flex: 0 0 auto;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+@media (max-width: 480px) {
+  .dc-modal-meta { grid-template-columns: 1fr; }
+  .dc-modal-footer { flex-direction: column-reverse; }
+  .dc-modal-btn { width: 100%; }
+  .dc-toast-region { top: 8px; right: 8px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dc-modal-overlay,
+  .dc-modal,
+  .dc-toast { transition: none; }
+  .dc-spinner { animation-duration: 2s; }
+}
+
+/* Nothing interactive may ever reach paper or a PDF. */
+@media print {
+  .dc-print-controls,
+  .dc-modal-overlay,
+  .dc-toast-region,
+  .dc-empty-state { display: none !important; }
 }

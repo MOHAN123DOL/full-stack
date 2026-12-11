@@ -1,5 +1,9 @@
 /* =========================================================================
    ProformaInvoicePrint.css
+   Updated: dynamic item columns (widths come from the <colgroup> built in
+   ProformaInvoicePrint.js, no nth-child / per-class widths any more),
+   shared logo geometry variables, Save Document popup, toasts, and print
+   rules that keep every control out of the printed page.
    (Cloned verbatim from TaxInvoicePrint.css — same class names, same page
    geometry — so the Proforma Invoice PDF is pixel-identical to the Tax
    Invoice PDF. Do not rename the .tip-* classes here; ProformaInvoicePrint.js
@@ -14,6 +18,20 @@
      no purple/orange accents.
    - Times New Roman throughout, A4 portrait.
    ========================================================================= */
+
+/* -------------------------------------------------------------------------
+   SHARED LOGO GEOMETRY (single source for preview, PDF clone and print)
+   85px = 22.49mm  : header logos (the size the preview has always shown;
+                     the old max-width/max-height: 85px capped the inline 90px)
+   38px = 10.05mm  : footer logos
+   ------------------------------------------------------------------------- */
+:root {
+  --tip-logo-box: 85px;
+  --tip-footer-logo-box: 38px;
+  /* Signature layout box (JS SIGN_BOX must match) */
+  --tip-sign-w: 160px;
+  --tip-sign-h: 100px;
+}
 
 * {
   box-sizing: border-box;
@@ -77,12 +95,305 @@ body {
   border-color: #d0d7e2;
   color: #1f2937;
 }
+
+.tip-btn--retry {
+  background: #b45309;
+  color: #fff;
+}
+
+.tip-btn[hidden] {
+  display: none;
+}
+
+.tip-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.tip-btn:focus-visible,
+.tip-modal__close:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+
 .tip-error {
   margin: 60px auto;
   max-width: 520px;
   text-align: center;
   font-family: "Segoe UI", Arial, sans-serif;
   color: #4b5563;
+}
+
+.tip-error__list {
+  margin: 10px 0 0;
+  padding-left: 20px;
+  text-align: left;
+  color: #b91c1c;
+}
+
+/* ========================================================================
+   SAVE DOCUMENT POPUP + TOASTS  (screen-only; see @media print below)
+   Lives outside .tip-pages, so it can never be part of the PDF capture.
+   ======================================================================== */
+
+.tip-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(15, 23, 42, 0.55);
+  opacity: 0;
+  transition: opacity 0.18s ease;
+  font-family: "Segoe UI", Arial, sans-serif;
+}
+
+.tip-modal-overlay.is-open {
+  opacity: 1;
+}
+
+.tip-modal {
+  width: 100%;
+  max-width: 460px;
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  background: #ffffff;
+  color: #1e293b;
+  border-radius: 12px;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.3);
+  transform: translateY(12px) scale(0.97);
+  transition: transform 0.18s ease;
+}
+
+.tip-modal-overlay.is-open .tip-modal {
+  transform: translateY(0) scale(1);
+}
+
+.tip-modal__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 20px;
+  border-bottom: 1px solid #eef2f6;
+}
+
+.tip-modal__title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.tip-modal__close {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 24px;
+  line-height: 1;
+  color: #64748b;
+  cursor: pointer;
+}
+
+.tip-modal__close:hover:not(:disabled) {
+  background: #f1f5f9;
+  color: #0f172a;
+}
+
+.tip-modal__close:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.tip-modal__body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px;
+}
+
+.tip-modal__row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  font-size: 14px;
+}
+
+.tip-modal__label {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #475569;
+}
+
+.tip-modal__value {
+  font-weight: 600;
+  color: #0f172a;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.tip-modal__field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tip-modal__input {
+  width: 100%;
+  padding: 10px 14px;
+  font: inherit;
+  font-size: 14px;
+  color: #1e293b;
+  background: #ffffff;
+  border: 1px solid #dce2ea;
+  border-radius: 8px;
+  outline: none;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.tip-modal__input:focus {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+}
+
+.tip-modal__input:disabled {
+  background: #f1f5f9;
+  color: #64748b;
+}
+
+.tip-modal__note {
+  margin: 0;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #92400e;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 8px;
+}
+
+.tip-modal__error {
+  margin: 0;
+  padding: 10px 12px;
+  font-size: 13px;
+  color: #b91c1c;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 8px;
+}
+
+.tip-modal__error[hidden],
+.tip-modal__progress[hidden] {
+  display: none;
+}
+
+.tip-modal__progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: #334155;
+}
+
+.tip-spinner {
+  width: 18px;
+  height: 18px;
+  border: 2px solid #cbd5e1;
+  border-top-color: #2563eb;
+  border-radius: 50%;
+  animation: tip-spin 0.8s linear infinite;
+}
+
+@keyframes tip-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.tip-modal__foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 14px 20px 18px;
+  border-top: 1px solid #eef2f6;
+}
+
+.tip-toast-region {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  z-index: 1100;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: min(92vw, 520px);
+  transform: translateX(-50%);
+  pointer-events: none;
+  font-family: "Segoe UI", Arial, sans-serif;
+}
+
+.tip-toast {
+  width: 100%;
+  padding: 12px 16px;
+  font-size: 14px;
+  line-height: 1.45;
+  color: #ffffff;
+  background: #1f2937;
+  border-radius: 8px;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.25);
+  opacity: 0;
+  transform: translateY(8px);
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.tip-toast.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.tip-toast--success {
+  background: #166534;
+}
+
+.tip-toast--error {
+  background: #b91c1c;
+}
+
+@media (max-width: 520px) {
+  .tip-toolbar {
+    flex-wrap: wrap;
+    padding: 10px 12px;
+  }
+
+  .tip-toolbar__status {
+    flex: 1 1 100%;
+  }
+
+  .tip-modal__foot {
+    flex-direction: column-reverse;
+  }
+
+  .tip-modal__foot .tip-btn {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tip-modal-overlay,
+  .tip-modal,
+  .tip-toast {
+    transition: none;
+  }
+
+  .tip-spinner {
+    animation-duration: 2s;
+  }
 }
 
 /* ========================================================================
@@ -263,34 +574,38 @@ body {
   padding-right: 2px !important;
 }
 
-.tip-h-logo--right img {
-  display: block;
-  width: 85px;
-  height: 85px;
-  max-width: 85px;
-  max-height: 85px;
-  object-fit: contain;
-  margin-left: auto !important;
-  margin-right: 0 !important;
-}
-.right-logo {
-    position: absolute;
-    right: 8px;
-    top: 50%;
-    transform: translateY(-50%);
-}
-
-.tip-h-logo img {
-  display: block;
-
-  width: 85px;
-  height: 85px;
-
-  max-width: 85px;
-  max-height: 85px;
-
-  object-fit: contain;
+/* ---------- LOGO FRAMES ----------
+   A fixed box (--tip-logo-box) with the artwork centred inside it. The
+   <img> gets explicit pixel width/height from fitFrameImages() in the JS
+   (natural aspect ratio, "contain" fit), so nothing depends on object-fit,
+   which html2canvas ignores. Preview, browser print and the PDF clone all
+   use this same geometry. The old duplicate img rules and the unused
+   .right-logo rule were removed. */
+.tip-logo-frame {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: var(--tip-logo-box);
+  height: var(--tip-logo-box);
   margin: 0;
+}
+
+.tip-logo-frame img {
+  display: block;
+  max-width: none;
+  max-height: none;
+  object-fit: fill;
+  margin: 0;
+}
+
+.tip-h-logo--left .tip-logo-frame {
+  margin: 0;
+}
+
+.tip-h-logo--right .tip-logo-frame {
+  margin-left: auto;
+  margin-right: 0;
 }
 
 .tip-h-company {
@@ -345,12 +660,9 @@ body {
   gap: 14px;
 }
 
-.tip-footer__logo {
-  display: block;
-  width: 38px;
-  height: 38px;
-  object-fit: contain;
-  flex: 0 0 auto;
+.tip-footer .tip-logo-frame {
+  width: var(--tip-footer-logo-box);
+  height: var(--tip-footer-logo-box);
 }
 
 .tip-footer__tagline {
@@ -421,46 +733,22 @@ body {
   line-height: 1.3;
 }
 
-.tip-col-sno {
-  width: 6%;
-  text-align: center;
+/* Column widths come from the <colgroup> built by ProformaInvoicePrint.js
+   from the shared column schema (always totalling 100%). Alignment comes
+   from the schema too (inline text-align on each cell). Nothing here may
+   set a per-column width. */
+.tip-items-table td,
+.tip-items-table th {
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
-.tip-col-desc {
-  width: 32%;
-  text-align: left;
-}
-
-.tip-col-hsn {
-  width: 12%;
-  text-align: center;
-}
-
-.tip-col-qty {
-  width: 15%;
-  text-align: center;
-}
-
-.tip-col-rate {
-  width: 17.5%;
-  text-align: right;
-}
-
-.tip-col-amt {
-  width: 17.5%;
-  text-align: right;
-}
-
-.tip-items-table td.tip-col-sno,
-.tip-items-table td.tip-col-hsn,
-.tip-items-table td.tip-col-qty {
-  text-align: center;
-}
-
-.tip-items-table td.tip-col-rate,
-.tip-items-table td.tip-col-amt {
-  text-align: right;
+.tip-items-table td.tip-nowrap {
   white-space: nowrap;
+}
+
+.tip-items-table td.tip-multiline {
+  white-space: pre-wrap;
 }
 
 .tip-empty-row td {
@@ -612,11 +900,34 @@ body {
 }
 
 .tip-sig-space {
-  height: 46px;
+  width: var(--tip-sign-w);
+  height: var(--tip-sign-h);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
 
+.tip-sig-space img {
+  display: block;
+  max-width: none;
+  max-height: none;
+  border: 0;
+  box-shadow: none;
+  filter: none;
+}
+
+/* Label shares the signature box's centre axis (not the cell width). */
 .tip-sig-authorised {
+  width: var(--tip-sign-w);
+  max-width: 100%;
+  margin-left: 0;
+  margin-right: 0;
   text-align: center;
+  text-decoration: none;
+  overflow-wrap: anywhere;
   font-weight: 700;
   margin-top: 2px !important;
 }
@@ -637,7 +948,16 @@ body {
     font-family: "Times New Roman", Times, serif !important;
   }
 
-  .tip-toolbar {
+  * {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  /* Controls never reach paper / PDF. */
+  .tip-toolbar,
+  .tip-modal-overlay,
+  .tip-toast-region,
+  .tip-error__list {
     display: none !important;
   }
 
@@ -646,7 +966,11 @@ body {
     gap: 0;
   }
 
+  /* 1123px is 297.14mm - a hair taller than the sheet, which can push a
+     blank page. Use physical A4 measurements for printing. */
   .tip-page {
+    width: 210mm !important;
+    height: 296.8mm !important;
     box-shadow: none !important;
     border: none !important;
     margin: 0 !important;
@@ -770,20 +1094,10 @@ body {
   border-collapse: collapse !important;
 }
 
-.tip-words-column {
-  width: 65% !important;
-}
-
-.tip-tax-label-column {
-  width: 17.5% !important;
-}
-
+/* The three <col> widths are set inline by ProformaInvoicePrint.js so the
+   tax value column lines up with the (dynamic) Amount column. */
 .tip-tax-pct-column {
-  width: 0 !important;
-}
-
-.tip-tax-value-column {
-  width: 17.5% !important;
+  width: 0;
 }
 
 .tip-tax-value {

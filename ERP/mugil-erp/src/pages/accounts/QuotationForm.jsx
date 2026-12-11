@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import VendorDetails from "../../components/VendorDetails";
-import OrderItemsTable from "../../components/OrderItemsTable";
 import AmountSummary from "../../components/AmountSummary";
 import TermsEditor from "../../components/TermsEditor";
 import { initialQuoteData } from "../../utils/initialData";
+import { formatINR } from "../../utils/calculations";
 import "./Quotation.css";
 import { useNavigate, useLocation } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
@@ -18,6 +18,13 @@ import { useAuth } from "../../context/AuthContext";
 const QUOTATION_CUSTOMERS_ENDPOINT = "/erp/quotation-customers/";
 const QUOTATION_NEXT_NUMBER_ENDPOINT = "/erp/quotations/next-number/";
 const QUOTATION_SAVE_ENDPOINT = "/erp/quotations/";
+
+/* The column configuration is only sent to / read from the backend when this
+   is true. It stays false until the Quotation model + serializer accept a
+   `column_config` JSON field (see the backend notes). While it is false the
+   configuration lives in memory for this session (form, preview, PDF) and is
+   NOT saved with the quotation. */
+const COLUMN_CONFIG_PERSISTENCE_ENABLED = false;
 
 /* Single generic error message for every failure. */
 const GENERIC_ERROR = "Something went wrong. Please try again.";
@@ -191,6 +198,11 @@ const normalizeQuoteData = (raw) => {
 
     vendor: normalizeVendor(source.vendor),
     signatures: normalizeSignatures(source.signatures),
+
+    // Manual signing is the default. Only a strict boolean true enables the
+    // digital signature image, so existing documents (which have no such
+    // property) and any odd value fall back to manual mode.
+    includeDigitalSignature: source.includeDigitalSignature === true,
   };
 };
 
@@ -263,6 +275,787 @@ const vendorsAreEqual = (a, b) => {
   );
 };
 
+/* =========================================================================
+   QUOTATION ITEM TABLE COLUMNS  (kept inside QuotationForm.jsx)
+   -------------------------------------------------------------------------
+   Column schema + "Manage Columns" dialog for the Quotation item table.
+
+   The SAME schema array is used for:
+     - the editable table in the form (QuotationItemsTable below)
+     - the public print page (passed to window.generateQuotationPrint)
+   so heading, order, width and alignment can never drift apart.
+
+   Schema entry:
+     { id, key, label, type, width, order, required, locked, align, custom }
+     id / key  stable technical identifiers (never derived from the heading
+               or the array position)
+     label     display heading only — safe to rename
+     type      text | multiline | number | decimal | date   (custom columns)
+               serial | currency | amount                    (built-in)
+     width     percent of the printable table width (sums to 100)
+     required  needed by calculations / validation -> cannot be deleted
+     locked    technical behaviour fixed (S.No is automatic, Total computed)
+     custom    true for user-added columns (value stored on the row under `id`)
+
+   The printable limit counts S.No but NOT the form-only Actions column.
+   The print page (public/QuotationPrint.js) is a standalone file and has its
+   own MAX_PRINTABLE_COLUMNS with the same value — keep the two in sync.
+   ========================================================================= */
+
+/** Single source of truth for this module (and the dialog / validation). */
+const MAX_PRINTABLE_COLUMNS = 7;
+
+const MAX_COLUMN_LABEL_LENGTH = 60;
+
+const COLUMN_DATA_TYPES = [
+  { value: "text", label: "Text" },
+  { value: "multiline", label: "Multiline text" },
+  { value: "number", label: "Number" },
+  { value: "decimal", label: "Decimal" },
+  { value: "date", label: "Date" },
+];
+
+const CUSTOM_TYPES = COLUMN_DATA_TYPES.map((t) => t.value);
+const ALIGNS = ["left", "center", "right"];
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+
+const BUILT_IN_TYPE_LABEL = {
+  serial: "Automatic",
+  currency: "Amount (₹)",
+  amount: "Computed",
+};
+
+/** Input type used by OrderItemsTable for the built-in columns. */
+const BUILT_IN_FORM_TYPE = {
+  description: "text",
+  sizeThickness: "text",
+  qty: "number",
+  unit: "text",
+  rate: "number",
+  total: "computed",
+};
+
+const CUSTOM_FORM_TYPE = {
+  text: "text",
+  multiline: "multiline",
+  number: "number",
+  decimal: "decimal",
+  date: "date",
+};
+
+const DEFAULT_COLUMNS = [
+  { id: "sno", key: "sno", label: "S.No", type: "serial", width: 6, required: true, locked: true, align: "center", custom: false },
+  { id: "description", key: "description", label: "Description of Items", type: "text", width: 22, required: true, locked: false, align: "left", custom: false },
+  { id: "sizeThickness", key: "sizeThickness", label: "Specification", type: "text", width: 24, required: false, locked: false, align: "left", custom: false },
+  { id: "qty", key: "qty", label: "Quantity", type: "decimal", width: 10, required: true, locked: false, align: "center", custom: false },
+  { id: "unit", key: "unit", label: "Unit", type: "text", width: 8, required: false, locked: false, align: "center", custom: false },
+  { id: "rate", key: "rate", label: "Rate per Unit (₹)", type: "currency", width: 15, required: true, locked: false, align: "right", custom: false },
+  { id: "total", key: "total", label: "Total (₹)", type: "amount", width: 15, required: true, locked: true, align: "right", custom: false },
+];
+
+const createDefaultQuotationColumns = () =>
+  DEFAULT_COLUMNS.map((c, index) => ({ ...c, order: index }));
+
+const findDefault = (key) => DEFAULT_COLUMNS.find((c) => c.key === key) || null;
+
+const minColumnWidth = (col) => {
+  if (col.type === "serial") return 4;
+  if (col.key === "description") return 15;
+  if (col.type === "currency" || col.type === "amount") return 13;
+  if (col.type === "date") return 9;
+  return 6;
+};
+
+/** Scales widths to exactly 100 % honouring per-column minimums. Mutates. */
+const normalizeWidthsInPlace = (cols) => {
+  const sum = cols.reduce((s, c) => s + (Number(c.width) || 0), 0);
+  if (!(sum > 0)) return false;
+
+  cols.forEach((c) => {
+    c.width = ((Number(c.width) || 0) * 100) / sum;
+  });
+
+  for (let i = 0; i < 25; i += 1) {
+    cols.forEach((c) => {
+      const min = minColumnWidth(c);
+      if (c.width < min) c.width = min;
+    });
+
+    const total = cols.reduce((s, c) => s + c.width, 0);
+    const over = total - 100;
+    if (Math.abs(over) < 0.0001) return true;
+
+    const free = cols.reduce(
+      (s, c) => s + Math.max(0, c.width - minColumnWidth(c)),
+      0,
+    );
+    if (over > 0 && free <= 0) return false;
+
+    if (over > 0) {
+      cols.forEach((c) => {
+        const slack = Math.max(0, c.width - minColumnWidth(c));
+        c.width -= (over * slack) / free;
+      });
+    } else {
+      const target = cols.find((c) => c.key === "description") || cols[0];
+      target.width -= over;
+    }
+  }
+  return true;
+};
+
+/**
+ * Validates a column configuration (from the form, a saved document or the
+ * dialog). Never silently drops anything: problems are returned in `errors`.
+ * Returns { columns, errors }.
+ */
+function normalizeColumnConfig(raw, maxColumns = MAX_PRINTABLE_COLUMNS) {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    const defaults = createDefaultQuotationColumns();
+    normalizeWidthsInPlace(defaults);
+    return { columns: defaults, errors: [] };
+  }
+
+  const errors = [];
+
+  if (raw.length > maxColumns) {
+    errors.push(
+      `This document has ${raw.length} columns, but a maximum of ${maxColumns} printable columns is allowed.`,
+    );
+  }
+
+  const seenIds = new Set();
+  const seenKeys = new Set();
+  const seenLabels = new Set();
+  const cols = [];
+
+  raw.forEach((src, index) => {
+    const where = `Column ${index + 1}`;
+    if (!src || typeof src !== "object") {
+      errors.push(`${where} is not a valid column definition.`);
+      return;
+    }
+
+    const id = String(src.id ?? "");
+    const key = String(src.key ?? "");
+    const def = findDefault(key);
+
+    if (!ID_RE.test(id)) return errors.push(`${where} has an invalid id.`);
+    if (seenIds.has(id)) return errors.push(`Duplicate column id: ${id}.`);
+    if (!def && !KEY_RE.test(key))
+      return errors.push(`${where} has an invalid field key.`);
+    if (seenKeys.has(key))
+      return errors.push(`Duplicate column field key: ${key}.`);
+
+    let label = String(src.label ?? "").trim();
+    if (!label) {
+      if (def) label = def.label;
+      else return errors.push(`${where} needs a heading.`);
+    }
+    if (label.length > MAX_COLUMN_LABEL_LENGTH)
+      return errors.push(
+        `${where} heading is longer than ${MAX_COLUMN_LABEL_LENGTH} characters.`,
+      );
+    if (seenLabels.has(label.toLowerCase()))
+      return errors.push(`The heading "${label}" is used more than once.`);
+
+    let type;
+    if (def) {
+      type = def.type;
+    } else {
+      type = String(src.type || "text");
+      if (!CUSTOM_TYPES.includes(type))
+        return errors.push(`${where} has an unsupported data type: ${type}.`);
+    }
+
+    let align = String(src.align || "");
+    if (!ALIGNS.includes(align)) {
+      align = def
+        ? def.align
+        : type === "number" || type === "decimal"
+          ? "right"
+          : "left";
+    }
+
+    let width = Number(src.width);
+    if (!Number.isFinite(width) || width <= 0) width = def ? def.width : 10;
+    width = Math.min(70, Math.max(3, width));
+
+    seenIds.add(id);
+    seenKeys.add(key);
+    seenLabels.add(label.toLowerCase());
+
+    cols.push({
+      id,
+      key,
+      label,
+      type,
+      width,
+      required: def ? def.required : false,
+      locked: def ? def.locked : false,
+      align,
+      custom: !def,
+      order: Number.isFinite(Number(src.order)) ? Number(src.order) : index,
+      _index: index,
+    });
+  });
+
+  cols.sort((a, b) => a.order - b.order || a._index - b._index);
+
+  DEFAULT_COLUMNS.forEach((def) => {
+    if (def.required && !seenKeys.has(def.key)) {
+      errors.push(`The required column "${def.label}" is missing.`);
+    }
+  });
+
+  // S.No is automatic and always first.
+  const snoIndex = cols.findIndex((c) => c.key === "sno");
+  if (snoIndex > 0) cols.unshift(cols.splice(snoIndex, 1)[0]);
+
+  if (!errors.length && !normalizeWidthsInPlace(cols)) {
+    errors.push(
+      "The column widths cannot fit on an A4 page. Remove a column or reset to the default configuration.",
+    );
+  }
+
+  return {
+    columns: cols.map(({ _index, ...c }, i) => ({ ...c, order: i })),
+    errors,
+  };
+}
+
+const countRowsWithData = (items, columnId) =>
+  (items || []).filter(
+    (it) => String(it?.[columnId] ?? "").trim() !== "",
+  ).length;
+
+const newCustomId = () =>
+  `custom_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+
+const columnLimitMessage = (max) =>
+  `Maximum ${max} columns are allowed for this document. Remove an existing optional column before adding a new column.`;
+
+/* =========================================================================
+   MANAGE COLUMNS DIALOG
+   ========================================================================= */
+
+function ManageColumnsDialog({
+  columns,
+  items,
+  maxColumns = MAX_PRINTABLE_COLUMNS,
+  persistenceEnabled = false,
+  onApply,
+  onCancel,
+}) {
+  const [draft, setDraft] = useState(() => columns.map((c) => ({ ...c })));
+  const [errors, setErrors] = useState([]);
+  const dialogRef = useRef(null);
+
+  useEffect(() => {
+    const node = dialogRef.current?.querySelector("input:not([disabled])");
+    node?.focus();
+  }, []);
+
+  const atLimit = draft.length >= maxColumns;
+
+  const widthTotal = useMemo(
+    () => draft.reduce((s, c) => s + (Number(c.width) || 0), 0),
+    [draft],
+  );
+
+  const patch = (id, changes) => {
+    setErrors([]);
+    setDraft((prev) => prev.map((c) => (c.id === id ? { ...c, ...changes } : c)));
+  };
+
+  const rebalance = (list) => {
+    const copy = list.map((c) => ({ ...c }));
+    normalizeWidthsInPlace(copy);
+    return copy;
+  };
+
+  const move = (id, direction) => {
+    setErrors([]);
+    setDraft((prev) => {
+      const index = prev.findIndex((c) => c.id === id);
+      const target = index + direction;
+      // Index 0 is S.No (always first); nothing may move into or out of it.
+      if (index < 1 || target < 1 || target >= prev.length) return prev;
+      const next = [...prev];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    });
+  };
+
+  const addColumn = () => {
+    if (atLimit) return;
+    setErrors([]);
+    setDraft((prev) => {
+      const id = newCustomId();
+      const label = `New Column ${prev.filter((c) => c.custom).length + 1}`;
+      return rebalance([
+        ...prev,
+        { id, key: id, label, type: "text", width: 10, required: false, locked: false, align: "left", custom: true },
+      ]);
+    });
+  };
+
+  const removeColumn = (id) => {
+    setErrors([]);
+    setDraft((prev) => rebalance(prev.filter((c) => c.id !== id)));
+  };
+
+  const resetDefaults = () => {
+    if (
+      !window.confirm(
+        "Reset the columns to the original default configuration? Custom columns will be removed.",
+      )
+    )
+      return;
+    setErrors([]);
+    setDraft(createDefaultQuotationColumns());
+  };
+
+  const apply = () => {
+    const candidate = draft.map((c, i) => ({
+      ...c,
+      label: String(c.label ?? "").trim(),
+      width: Number(c.width),
+      order: i,
+    }));
+
+    // Blank headings are errors in the dialog (normalize would substitute
+    // the default for built-ins, which would hide the mistake).
+    const blank = candidate.filter((c) => !c.label);
+    const problems = blank.map((c) => `Enter a heading for every column.`);
+
+    if (!problems.length) {
+      const { columns: cleaned, errors: configErrors } = normalizeColumnConfig(
+        candidate,
+        maxColumns,
+      );
+      if (configErrors.length) {
+        setErrors(configErrors);
+        return;
+      }
+
+      const keptIds = new Set(cleaned.map((c) => c.id));
+      const removed = columns.filter((c) => !keptIds.has(c.id));
+      const withData = removed
+        .map((c) => ({ col: c, rows: countRowsWithData(items, c.id) }))
+        .filter((r) => r.rows > 0);
+
+      if (withData.length) {
+        const names = withData
+          .map((r) => `"${r.col.label}" (${r.rows} row${r.rows > 1 ? "s" : ""})`)
+          .join(", ");
+        const ok = window.confirm(
+          `You are deleting column(s) that already contain data: ${names}.\n\nThe values in those columns will be permanently removed from the items. Continue?`,
+        );
+        if (!ok) return;
+      }
+
+      onApply(
+        cleaned,
+        removed.map((c) => c.id),
+      );
+      return;
+    }
+
+    setErrors([...new Set(problems)]);
+  };
+
+  const onKeyDown = (event) => {
+    if (event.key === "Escape") {
+      event.stopPropagation();
+      onCancel();
+    }
+  };
+
+  return (
+    <div className="qcm-overlay" onKeyDown={onKeyDown}>
+      <div
+        className="qcm-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="qcm-title"
+        ref={dialogRef}
+      >
+        <div className="qcm-header">
+          <h3 id="qcm-title">Manage Columns</h3>
+          <span className={`qcm-counter ${atLimit ? "qcm-counter--full" : ""}`}>
+            Columns used: {draft.length} / {maxColumns}
+          </span>
+        </div>
+
+        <div className="qcm-body">
+          <p className="qcm-hint">
+            These columns are used in the form table, the preview, the PDF and
+            the printout. S.No is automatic. The Actions column is for editing
+            only and is never printed.
+          </p>
+
+          {!persistenceEnabled && (
+            <p className="qcm-warning" role="note">
+              Column changes apply to this session and its preview/PDF. They
+              are not saved with the quotation until backend support is enabled.
+            </p>
+          )}
+
+          <div className="qcm-table-wrap">
+            <table className="qcm-table">
+              <thead>
+                <tr>
+                  <th scope="col">Order</th>
+                  <th scope="col">Heading</th>
+                  <th scope="col">Data type</th>
+                  <th scope="col">Align</th>
+                  <th scope="col">Width %</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">
+                    <span className="qcm-sr">Delete</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {draft.map((c, index) => {
+                  const isSno = c.key === "sno";
+                  const deletable = !c.required && !c.locked;
+                  return (
+                    <tr key={c.id}>
+                      <td className="qcm-order">
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => move(c.id, -1)}
+                          disabled={isSno || index <= 1}
+                          aria-label={`Move ${c.label} up`}
+                        >
+                          ▲
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => move(c.id, 1)}
+                          disabled={isSno || index === draft.length - 1}
+                          aria-label={`Move ${c.label} down`}
+                        >
+                          ▼
+                        </button>
+                      </td>
+                      <td>
+                        <input
+                          className="form-input"
+                          value={c.label}
+                          maxLength={MAX_COLUMN_LABEL_LENGTH}
+                          onChange={(e) => patch(c.id, { label: e.target.value })}
+                          aria-label={`Heading for ${c.id}`}
+                        />
+                      </td>
+                      <td>
+                        {c.custom ? (
+                          <select
+                            className="form-input"
+                            value={c.type}
+                            onChange={(e) => patch(c.id, { type: e.target.value })}
+                            aria-label={`Data type for ${c.label}`}
+                          >
+                            {COLUMN_DATA_TYPES.map((t) => (
+                              <option key={t.value} value={t.value}>
+                                {t.label}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span className="qcm-fixed">
+                            {BUILT_IN_TYPE_LABEL[c.type] ||
+                              (c.type === "decimal" ? "Decimal" : "Text")}
+                          </span>
+                        )}
+                      </td>
+                      <td>
+                        <select
+                          className="form-input"
+                          value={c.align}
+                          onChange={(e) => patch(c.id, { align: e.target.value })}
+                          aria-label={`Alignment for ${c.label}`}
+                        >
+                          {ALIGNS.map((a) => (
+                            <option key={a} value={a}>
+                              {a[0].toUpperCase() + a.slice(1)}
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+                      <td>
+                        <input
+                          className="form-input qcm-width"
+                          type="number"
+                          min={minColumnWidth(c)}
+                          max="70"
+                          step="0.5"
+                          value={Number.isFinite(Number(c.width)) ? Math.round(c.width * 10) / 10 : ""}
+                          onChange={(e) => patch(c.id, { width: e.target.value })}
+                          aria-label={`Width percent for ${c.label}`}
+                        />
+                      </td>
+                      <td>
+                        <span
+                          className={`qcm-badge ${deletable ? "" : "qcm-badge--required"}`}
+                        >
+                          {isSno ? "Automatic" : c.locked ? "Locked" : c.required ? "Required" : "Optional"}
+                        </span>
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="icon-btn icon-btn--danger"
+                          onClick={() => removeColumn(c.id)}
+                          disabled={!deletable}
+                          title={
+                            deletable
+                              ? "Delete column"
+                              : "This column is required for calculations and cannot be deleted"
+                          }
+                          aria-label={`Delete ${c.label}`}
+                        >
+                          ✕
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="qcm-width-row">
+            <span>
+              Total width: {Math.round(widthTotal * 10) / 10}% (scaled to 100% when applied)
+            </span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setDraft((prev) => rebalance(prev))}
+            >
+              Auto-balance widths
+            </button>
+          </div>
+
+          {atLimit && (
+            <p className="qcm-limit" role="alert">
+              {columnLimitMessage(maxColumns)}
+            </p>
+          )}
+
+          {errors.length > 0 && (
+            <ul className="qcm-errors" role="alert">
+              {errors.map((message) => (
+                <li key={message}>{message}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="qcm-footer">
+          <div className="qcm-footer__left">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={addColumn}
+              disabled={atLimit}
+              title={atLimit ? columnLimitMessage(maxColumns) : undefined}
+            >
+              + Add Column
+            </button>
+            <button type="button" className="btn btn-outline" onClick={resetDefaults}>
+              Reset to Default
+            </button>
+          </div>
+          <div className="qcm-footer__right">
+            <button type="button" className="btn btn-secondary" onClick={onCancel}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-primary" onClick={apply}>
+              Apply
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* =========================================================================
+   QUOTATION ITEM TABLE (editable form table, driven by the column schema)
+   -------------------------------------------------------------------------
+   Self-contained table for the Quotation page, so it no longer depends on the
+   shared order-items component. Rows keep the same item keys as before
+   (description, sizeThickness, qty, unit, rate); custom column values are
+   stored on the row under the column's stable id. Total = qty x rate and
+   never changes with column order or headings.
+   ========================================================================= */
+
+const newRowId = () =>
+  `row-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+const ITEM_FIELD_META = {
+  description: { placeholder: "Description", minWidth: 180 },
+  sizeThickness: { placeholder: "Size / Thickness", minWidth: 160 },
+  qty: { placeholder: "0" },
+  unit: { placeholder: "Unit" },
+  rate: { placeholder: "0.00" },
+};
+
+const ITEM_FIELD_DEFAULTS = { unit: "No", qty: "1" };
+
+function QuotationItemsTable({ items, columns: schema, onChange }) {
+  // S.No is automatic (the "#" cell); Actions is form-only and never printed.
+  const bodyColumns = schema.filter((c) => c.key !== "sno");
+
+  const updateItem = (id, key, value) => {
+    onChange(items.map((it) => (it.id === id ? { ...it, [key]: value } : it)));
+  };
+
+  const addRow = () => {
+    const row = { id: newRowId() };
+    bodyColumns.forEach((c) => {
+      if (c.id === "total") return; // computed, never stored
+      row[c.id] =
+        ITEM_FIELD_DEFAULTS[c.id] !== undefined ? ITEM_FIELD_DEFAULTS[c.id] : "";
+    });
+    onChange([...items, row]);
+  };
+
+  const deleteRow = (id) => {
+    if (items.length === 1) return;
+    onChange(items.filter((it) => it.id !== id));
+  };
+
+  const duplicateRow = (id) => {
+    const index = items.findIndex((it) => it.id === id);
+    if (index === -1) return;
+    const next = [...items];
+    next.splice(index + 1, 0, { ...items[index], id: newRowId() });
+    onChange(next);
+  };
+
+  const renderInput = (c, item) => {
+    const value = item[c.id] ?? "";
+    const meta = ITEM_FIELD_META[c.id] || {};
+    const style = meta.minWidth ? { minWidth: meta.minWidth } : undefined;
+    const onValue = (e) => updateItem(item.id, c.id, e.target.value);
+    const type = c.custom
+      ? CUSTOM_FORM_TYPE[c.type] || "text"
+      : BUILT_IN_FORM_TYPE[c.id] || "text";
+
+    if (type === "computed") {
+      const total = (Number(item.qty) || 0) * (Number(item.rate) || 0);
+      return (
+        <span className="computed-total">
+          {formatINR(total, { withSymbol: false })}
+        </span>
+      );
+    }
+
+    if (type === "date") {
+      return <input type="date" value={value} onChange={onValue} />;
+    }
+
+    if (type === "number" || type === "decimal") {
+      return (
+        <input
+          className="num-input"
+          type="number"
+          step={type === "decimal" ? "any" : undefined}
+          value={value}
+          onChange={onValue}
+          placeholder={meta.placeholder || "0"}
+        />
+      );
+    }
+
+    if (type === "multiline") {
+      return (
+        <textarea
+          className="cell-textarea"
+          rows={2}
+          value={value}
+          onChange={onValue}
+          placeholder={c.label}
+          style={{ minWidth: 160 }}
+        />
+      );
+    }
+
+    return (
+      <input
+        value={value}
+        onChange={onValue}
+        placeholder={meta.placeholder || c.label}
+        style={style}
+      />
+    );
+  };
+
+  return (
+    <div>
+      <div className="items-table-wrap">
+        <table className="items-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              {bodyColumns.map((c) => (
+                <th key={c.id}>{c.label}</th>
+              ))}
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {items.map((item, index) => (
+              <tr key={item.id}>
+                <td className="sno-cell">{index + 1}</td>
+                {bodyColumns.map((c) => (
+                  <td key={c.id}>{renderInput(c, item)}</td>
+                ))}
+                <td className="row-actions">
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="Duplicate row"
+                    onClick={() => duplicateRow(item.id)}
+                  >
+                    ⧉
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn icon-btn--danger"
+                    title="Delete row"
+                    onClick={() => deleteRow(item.id)}
+                    disabled={items.length === 1}
+                  >
+                    ✕
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <div className="items-table-actions">
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={addRow}
+          >
+            + Add Row
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function QuotationForm() {
   const navigate = useNavigate();
   const location = useLocation();
@@ -288,6 +1081,11 @@ export default function QuotationForm() {
 
   const [errors, setErrors] = useState({});
 
+  // Printable item-table column configuration (shared by form, preview, PDF)
+  const [columns, setColumns] = useState(createDefaultQuotationColumns);
+  const [columnsDialogOpen, setColumnsDialogOpen] = useState(false);
+  const [columnsNotice, setColumnsNotice] = useState("");
+
   // Customers
   const [customers, setCustomers] = useState([]);
   const [customersLoading, setCustomersLoading] = useState(false);
@@ -306,6 +1104,56 @@ export default function QuotationForm() {
   const [quotationNumberError, setQuotationNumberError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
+
+  // ============================================================
+  // COLUMN CONFIGURATION (load / apply)
+  // Backward compatible: documents without a configuration get the default
+  // seven columns. An invalid saved configuration is reported, never
+  // silently discarded.
+  // ============================================================
+  const applyColumnConfig = useCallback((raw) => {
+    if (!Array.isArray(raw) || raw.length === 0) {
+      setColumns(createDefaultQuotationColumns());
+      setColumnsNotice("");
+      return;
+    }
+
+    const result = normalizeColumnConfig(raw);
+
+    if (result.errors.length) {
+      setColumns(createDefaultQuotationColumns());
+      setColumnsNotice(
+        `The saved column configuration is invalid and the default columns are shown instead. ${result.errors.join(" ")} Use Manage Columns to rebuild it.`,
+      );
+      return;
+    }
+
+    setColumns(result.columns);
+    setColumnsNotice("");
+  }, []);
+
+  const handleApplyColumns = (nextColumns, removedIds) => {
+    setColumns(nextColumns);
+    setColumnsNotice("");
+
+    if (removedIds.length) {
+      setData((previous) => ({
+        ...previous,
+        items: previous.items.map((item) => {
+          const copy = { ...item };
+          removedIds.forEach((id) => delete copy[id]);
+          return copy;
+        }),
+      }));
+    }
+
+    setErrors((previous) => {
+      const next = { ...previous };
+      delete next.columns;
+      return next;
+    });
+    setColumnsDialogOpen(false);
+  };
 
   // ============================================================
   // BACK NAVIGATION
@@ -356,6 +1204,8 @@ export default function QuotationForm() {
       email: reportCustomer.email || "",
     };
 
+    applyColumnConfig(reportData.columnConfig ?? reportData.column_config);
+
     setData((previous) =>
       normalizeQuoteData({
         ...previous,
@@ -381,7 +1231,7 @@ export default function QuotationForm() {
     setSelectedCustomerId(String(reportCustomer.id || ""));
     setOriginalVendor(reportVendor);
     setErrors({});
-  }, [location.state, reportMode, reportNumber]);
+  }, [location.state, reportMode, reportNumber, applyColumnConfig]);
 
   // ============================================================
   // LOAD CUSTOMERS
@@ -444,6 +1294,8 @@ export default function QuotationForm() {
       const serverData = responseData.data;
 
       if (serverData) {
+        if (serverData.column_config) applyColumnConfig(serverData.column_config);
+
         setData((previous) =>
           normalizeQuoteData({
             ...previous,
@@ -496,7 +1348,7 @@ export default function QuotationForm() {
     } finally {
       setQuotationNumberLoading(false);
     }
-  }, [accessToken]);
+  }, [accessToken, applyColumnConfig]);
 
   // ============================================================
   // REPORT-VIEW: NUMBER CHOICE HANDLERS
@@ -867,6 +1719,11 @@ export default function QuotationForm() {
       next.items = "Add at least one item with a description and quantity";
     }
 
+    const columnCheck = normalizeColumnConfig(columns);
+    if (columnCheck.errors.length) {
+      next.columns = `Item table columns: ${columnCheck.errors.join(" ")}`;
+    }
+
     const gst = Number(data.gstPercent || 0);
 
     if (!Number.isFinite(gst) || gst < 0) {
@@ -905,6 +1762,8 @@ export default function QuotationForm() {
     });
 
     setErrors({});
+    setColumns(createDefaultQuotationColumns());
+    setColumnsNotice("");
     setCustomerActionError("");
     setSubmitError("");
     setQuotationNumberError("");
@@ -943,6 +1802,7 @@ export default function QuotationForm() {
       company_name: data.companyName || "",
       designation: data.designation || "",
       gst_percent: Number(data.gstPercent) || 0,
+      ...(COLUMN_CONFIG_PERSISTENCE_ENABLED ? { column_config: columns } : {}),
       // Keep the status of an existing quotation; nothing is sent for new ones.
       ...(data.status ? { status: data.status } : {}),
     };
@@ -992,6 +1852,7 @@ export default function QuotationForm() {
       quotationNumber:
         savedQuotation.quotation_number || data.quotationNumber,
       quotationDate: savedQuotation.quotation_date || data.quotationDate,
+      columnConfig: columns,
     });
 
     setData(previewData);
@@ -1003,7 +1864,7 @@ export default function QuotationForm() {
         gstPercent: quotationGstPercent,
         gstAmount: quotationGstAmount,
         grandTotal: quotationFinalTotal,
-      });
+      }, columns);
     } catch (err) {
       console.error(err);
       setSubmitError(
@@ -1434,14 +2295,55 @@ export default function QuotationForm() {
 
         {/* 04 QUOTATION ITEMS */}
         <section className="form-section">
-          <h3 className="form-section-title">Quotation Items</h3>
+          <div className="form-section-head">
+            <h3 className="form-section-title">Quotation Items</h3>
 
-          <OrderItemsTable
-            variant="quote"
-            mode="form"
+            <div className="qcm-toolbar">
+              <span
+                className={`qcm-counter ${
+                  columns.length >= MAX_PRINTABLE_COLUMNS
+                    ? "qcm-counter--full"
+                    : ""
+                }`}
+              >
+                Columns used: {columns.length} / {MAX_PRINTABLE_COLUMNS}
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setColumnsDialogOpen(true)}
+              >
+                ⚙ Manage Columns
+              </button>
+            </div>
+          </div>
+
+          {columnsNotice && (
+            <div className="qt-alert">
+              <div className="qt-alert__icon">!</div>
+              <div className="qt-alert__content">
+                <strong>Column configuration</strong>
+                <span>{columnsNotice}</span>
+              </div>
+            </div>
+          )}
+
+          <QuotationItemsTable
             items={data.items}
+            columns={columns}
             onChange={(items) => set("items", items)}
           />
+
+          {columnsDialogOpen && (
+            <ManageColumnsDialog
+              columns={columns}
+              items={data.items}
+              maxColumns={MAX_PRINTABLE_COLUMNS}
+              persistenceEnabled={COLUMN_CONFIG_PERSISTENCE_ENABLED}
+              onApply={handleApplyColumns}
+              onCancel={() => setColumnsDialogOpen(false)}
+            />
+          )}
         </section>
 
         {/* 05 AMOUNT SUMMARY */}
@@ -1612,6 +2514,29 @@ export default function QuotationForm() {
                 onChange={(e) => set("designation", e.target.value)}
               />
             </label>
+          </div>
+        </section>
+
+        {/* 09 SIGNATURE SETTINGS */}
+        <section className="form-section">
+          <h3 className="form-section-title">Signature Settings</h3>
+
+          <div className="signature-settings">
+            <label className="signature-settings__checkbox">
+              <input
+                type="checkbox"
+                checked={data.includeDigitalSignature === true}
+                onChange={(e) =>
+                  set("includeDigitalSignature", e.target.checked)
+                }
+              />
+              <span>Include Digital Signature</span>
+            </label>
+
+            <p className="signature-settings__help">
+              Enable this option to include the authorised signature image in
+              the document. Leave it unchecked for manual signing.
+            </p>
           </div>
         </section>
 

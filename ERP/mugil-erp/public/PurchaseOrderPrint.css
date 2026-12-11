@@ -2,6 +2,19 @@
    PurchaseOrderPrint.css
    ========================================================================= */
 
+/* Signature layout box (shared by manual + digital modes) and donation row. */
+:root {
+  --pop-sign-w: 160px;
+  --pop-sign-h: 100px;
+
+  /*
+   * Donation row (Tamil text + icons) is nudged down inside the footer.
+   * The footer sits 10mm above the page edge (PAGE_MM.marginBottom), so a
+   * 7mm shift leaves roughly 3mm clearance at the bottom of the A4 page.
+   */
+  --pop-donation-shift: 7mm;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -260,6 +273,10 @@ body {
   color: #444;
 }
 
+.pop-footer__unit {
+  font-weight: 700;
+}
+
 .pop-footer__contact {
   margin: 1px 0;
 
@@ -281,6 +298,14 @@ body {
   height: 27px;
 
   margin-top: 2px;
+
+  /*
+   * Moves only the donation row. Relative offset does not change the
+   * footer's measured height, so pagination and the other footer lines
+   * stay exactly where they were.
+   */
+  position: relative;
+  top: var(--pop-donation-shift);
 }
 
 .pop-footer__tagline {
@@ -401,6 +426,8 @@ body {
 .pop-vendor {
   margin-bottom: 5px;
 
+  font-weight: 400;
+
   font-size: 13px;
   line-height: 1.32;
 }
@@ -415,8 +442,9 @@ body {
   font-weight: 700;
 }
 
+/* Only the "To," heading is bold; everything below it is normal weight. */
 .pop-vendor__name {
-  font-weight: 700;
+  font-weight: 400;
 }
 
 /* =========================================================================
@@ -658,14 +686,46 @@ body {
    SIGNATURE
    ========================================================================= */
 
+/*
+ * Compact signature block, kept on the left. The box is --pop-sign-w wide;
+ * the signature image, name, company and location all share its centre
+ * axis. The same box (and height) is used in manual and digital modes, so
+ * the closing section never shifts when the mode changes.
+ */
 .pop-signoff {
+  width: var(--pop-sign-w);
+
   margin-top: 12px;
+  margin-left: 0;
+  margin-right: 0;
+  padding: 0;
+
   font-size: 11px;
   line-height: 1.3;
+
+  text-align: center;
 }
 
 .pop-signoff__space {
-  height: 32px;
+  width: var(--pop-sign-w);
+  height: var(--pop-sign-h);
+
+  display: flex;
+  align-items: center;
+  justify-content: center;
+
+  margin: 0;
+  padding: 0;
+
+  border: none;
+}
+
+.pop-signoff__space img {
+  display: block;
+
+  border: 0;
+  box-shadow: none;
+  filter: none;
 }
 
 .pop-signoff__name {
@@ -676,6 +736,45 @@ body {
 
 .pop-signoff p {
   margin: 2px 0;
+
+  max-width: 100%;
+
+  text-align: center;
+  text-decoration: none;
+
+  overflow-wrap: anywhere;
+}
+
+/* =========================================================================
+   SIGNATURE LOAD ERROR (preview tab only)
+   ========================================================================= */
+
+.pop-error-box {
+  max-width: 560px;
+
+  margin: 40px auto;
+  padding: 20px 24px;
+
+  background: #fff;
+  border: 1px solid #d5d5d5;
+  border-radius: 6px;
+
+  font-family: Arial, sans-serif;
+  text-align: center;
+}
+
+.pop-error-box .pop-error {
+  margin: 0 0 16px;
+
+  font-size: 14px;
+  line-height: 1.5;
+  color: #b42318;
+}
+
+.pop-error-box__actions {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
 }
 
 /* =========================================================================

@@ -22,6 +22,74 @@
   -->
   <div id="qp-print-app-root"></div>
 
+  <!--
+    SAVE DOCUMENT POPUP
+    Pure front-end. It sits OUTSIDE #qp-print-app-root / .qp-pages, so it is
+    never cloned into the PDF capture, and QuotationPrint.css hides it (and
+    the toast area) under @media print. It is hidden until "Save PDF" is
+    clicked; opening or closing it makes no network request.
+    The same markup + QuotationPrint.css rules can be reused by every other
+    ERP document print page — only the document type / number text that
+    the script writes into it differs.
+  -->
+  <div id="qp-save-overlay" class="qp-modal-overlay" hidden aria-hidden="true">
+    <div
+      class="qp-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="qp-save-title"
+    >
+      <div class="qp-modal__header">
+        <h2 id="qp-save-title" class="qp-modal__title">Save Document</h2>
+        <button
+          type="button"
+          id="qp-save-close"
+          class="qp-modal__close"
+          aria-label="Close"
+        >&times;</button>
+      </div>
+
+      <div class="qp-modal__body">
+        <dl class="qp-modal__meta">
+          <dt>Document type</dt>
+          <dd id="qp-save-doctype"></dd>
+          <dt>Document number</dt>
+          <dd id="qp-save-docnum"></dd>
+          <dt>File format</dt>
+          <dd>PDF (.pdf)</dd>
+        </dl>
+
+        <label class="qp-modal__label" for="qp-save-filename">File name</label>
+        <div class="qp-modal__field">
+          <input
+            id="qp-save-filename"
+            class="qp-modal__input"
+            type="text"
+            maxlength="120"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <span class="qp-modal__ext">.pdf</span>
+        </div>
+
+        <p id="qp-save-error" class="qp-modal__error" role="alert" hidden></p>
+        <p id="qp-save-note" class="qp-modal__note" hidden></p>
+
+        <div id="qp-save-loading" class="qp-modal__loading" role="status" hidden>
+          <span class="qp-spinner" aria-hidden="true"></span>
+          <span id="qp-save-loading-text">Generating PDF…</span>
+        </div>
+      </div>
+
+      <div class="qp-modal__footer">
+        <button type="button" id="qp-save-cancel" class="qp-btn qp-btn--ghost">Cancel</button>
+        <button type="button" id="qp-save-submit" class="qp-btn qp-btn--primary">Save As</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="qp-toast-host" class="qp-toast-host" aria-live="polite"></div>
+
   <script src="./QuotationPrint.js"></script>
 </body>
 </html>

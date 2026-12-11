@@ -140,6 +140,34 @@
   };
 
   /* =======================================================================
+     ASSET URLS
+     -----------------------------------------------------------------------
+     Only the authorised signature image is configured here. The existing
+     logo / donation images keep their current inline paths.
+     ======================================================================= */
+
+  var ASSET_URLS = {
+    signature: "/rajappa-sign.jpg",
+  };
+
+  var SIGNATURE_ERROR_MESSAGE =
+    "Unable to load the digital signature. Please check the signature image or switch to manual signature mode.";
+
+  /*
+   * Fallback signature layout box (px). The live values are read from the
+   * --pop-sign-w / --pop-sign-h CSS variables so CSS stays the single
+   * source of truth; these fallbacks match the CSS defaults.
+   */
+  var SIGNATURE_BOX_FALLBACK = { width: 160, height: 100 };
+
+  /*
+   * Set by the boot code once the signature JPG has loaded successfully
+   * (digital-signature mode only). Holds the final, proportionally fitted
+   * pixel size so preview, PDF and print render the image identically.
+   */
+  var signatureAsset = null;
+
+  /* =======================================================================
      BASIC HELPERS
      ======================================================================= */
 
@@ -757,14 +785,163 @@
         return;
       }
 
+      startDocument(root, payload);
+    },
+  );
+
+  /* =======================================================================
+     SIGNATURE PRELOAD + START
+     -----------------------------------------------------------------------
+     Digital-signature mode only. The JPG is fully loaded (and its natural
+     size read) BEFORE the document is measured, so the measured heights
+     match what is rendered, printed and exported to PDF.
+
+     Manual mode (the default) never touches the image, so a missing file
+     cannot affect document generation.
+     ======================================================================= */
+
+  function readCssPx(name, fallback) {
+    try {
+      var raw = window
+        .getComputedStyle(document.documentElement)
+        .getPropertyValue(name);
+      var value = parseFloat(raw);
+
+      return value > 0 ? value : fallback;
+    } catch (error) {
+      return fallback;
+    }
+  }
+
+  function loadSignatureAsset(onSuccess, onFailure) {
+    var boxWidth = readCssPx(
+      "--pop-sign-w",
+      SIGNATURE_BOX_FALLBACK.width,
+    );
+
+    var boxHeight = readCssPx(
+      "--pop-sign-h",
+      SIGNATURE_BOX_FALLBACK.height,
+    );
+
+    var image = new Image();
+
+    image.onload = function () {
+      var naturalWidth = image.naturalWidth;
+      var naturalHeight = image.naturalHeight;
+
+      if (!naturalWidth || !naturalHeight) {
+        onFailure();
+        return;
+      }
+
+      /* Fit inside the box, keep aspect ratio, never upscale. */
+      var scale = Math.min(
+        1,
+        boxWidth / naturalWidth,
+        boxHeight / naturalHeight,
+      );
+
+      onSuccess({
+        src: ASSET_URLS.signature,
+        width: Math.max(
+          1,
+          Math.round(naturalWidth * scale),
+        ),
+        height: Math.max(
+          1,
+          Math.round(naturalHeight * scale),
+        ),
+      });
+    };
+
+    image.onerror = function () {
+      onFailure();
+    };
+
+    image.src = ASSET_URLS.signature;
+  }
+
+  function startDocument(root, payload) {
+    var data = payload.data;
+
+    function build() {
       buildDocument(
         root,
-        payload.data,
+        data,
         payload.summary,
         payload.columns,
       );
-    },
-  );
+    }
+
+    if (data.includeDigitalSignature !== true) {
+      signatureAsset = null;
+      build();
+      return;
+    }
+
+    function attempt() {
+      loadSignatureAsset(
+        function (asset) {
+          signatureAsset = asset;
+
+          while (root.firstChild) {
+            root.removeChild(root.firstChild);
+          }
+
+          build();
+        },
+        function () {
+          showSignatureError(root, attempt);
+        },
+      );
+    }
+
+    attempt();
+  }
+
+  function showSignatureError(root, retry) {
+    while (root.firstChild) {
+      root.removeChild(root.firstChild);
+    }
+
+    var box = el("div", "pop-error-box");
+
+    box.appendChild(
+      el(
+        "p",
+        "pop-error",
+        escapeHtml(SIGNATURE_ERROR_MESSAGE),
+      ),
+    );
+
+    var retryBtn = el(
+      "button",
+      "pop-btn pop-btn--primary",
+      "Retry",
+    );
+
+    retryBtn.type = "button";
+    retryBtn.addEventListener("click", retry);
+
+    var closeBtn = el(
+      "button",
+      "pop-btn pop-btn--ghost",
+      "Close and return to form",
+    );
+
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", function () {
+      window.close();
+    });
+
+    var actions = el("div", "pop-error-box__actions");
+    actions.appendChild(retryBtn);
+    actions.appendChild(closeBtn);
+    box.appendChild(actions);
+
+    root.appendChild(box);
+  }
 
   /* =======================================================================
      HEADER
@@ -860,7 +1037,8 @@
       el(
         "p",
         "pop-footer__address",
-        escapeHtml(LETTERHEAD.address),
+        '<strong class="pop-footer__unit">Unit 1:</strong> ' +
+          escapeHtml(LETTERHEAD.address),
       ),
     );
 
@@ -868,7 +1046,8 @@
       el(
         "p",
         "pop-footer__address",
-        "S.F. No: 436 / 5A, Near B K Bharath Township, Thanjavur Main Road, Valavanthankottai, Trichy - 620015",
+        '<strong class="pop-footer__unit">Unit 2:</strong> ' +
+          "S.F. No: 436 / 5A, Near B K Bharath Township, Thanjavur Main Road, Valavanthankottai, Trichy - 620015",
       ),
     );
 
@@ -1159,14 +1338,51 @@
      ======================================================================= */
 
   function buildIntroNode(data) {
-    var referenceNumber =
-      data.refQuoteNumber ||
-      "________________";
+    /*
+     * Quotation reference is optional:
+     *   number + date  -> "With reference to your quotation X dated D, we are pleased ..."
+     *   number only    -> "With reference to your quotation X, we are pleased ..."
+     *   date only      -> "With reference to your quotation dated D, we are pleased ..."
+     *   neither        -> "We are pleased to place the purchase order ..."
+     */
+    var referenceNumber = String(
+      data.refQuoteNumber || "",
+    ).trim();
 
     var referenceDate = data.refDate
-      ? " dated " +
-        formatDateDisplay(data.refDate)
+      ? formatDateDisplay(data.refDate)
       : "";
+
+    var referencePart = "";
+
+    if (referenceNumber || referenceDate) {
+      referencePart =
+        "With reference to your quotation";
+
+      if (referenceNumber) {
+        referencePart +=
+          " <strong>" +
+          escapeHtml(referenceNumber) +
+          "</strong>";
+      }
+
+      if (referenceDate) {
+        referencePart +=
+          " dated " +
+          escapeHtml(referenceDate);
+      }
+
+      referencePart += ", ";
+    }
+
+    var orderSentence =
+      "we are pleased to place the purchase order as per the below mentioned details.";
+
+    if (!referencePart) {
+      orderSentence =
+        orderSentence.charAt(0).toUpperCase() +
+        orderSentence.slice(1);
+    }
 
     var intro = el(
       "div",
@@ -1185,12 +1401,7 @@
       el(
         "p",
         "pop-intro__body",
-        "With reference to your quotation " +
-          "<strong>" +
-          escapeHtml(referenceNumber) +
-          "</strong>" +
-          escapeHtml(referenceDate) +
-          ", we are pleased to place the purchase order as per the below mentioned details.",
+        referencePart + orderSentence,
       ),
     );
 
@@ -2228,12 +2439,35 @@
       "pop-signoff",
     );
 
-    signoff.appendChild(
-      el(
-        "div",
-        "pop-signoff__space",
-      ),
+    /*
+     * Signature area: identical 160 x 100 px box in both modes.
+     * Manual mode (default): empty box, no placeholder, no line.
+     * Digital mode: the authorised JPG, fitted proportionally.
+     */
+    var signSpace = el(
+      "div",
+      "pop-signoff__space",
     );
+
+    if (
+      data.includeDigitalSignature === true &&
+      signatureAsset
+    ) {
+      var signImg = document.createElement("img");
+
+      signImg.src = signatureAsset.src;
+      signImg.alt = "Authorised signature";
+      signImg.width = signatureAsset.width;
+      signImg.height = signatureAsset.height;
+      signImg.style.width =
+        signatureAsset.width + "px";
+      signImg.style.height =
+        signatureAsset.height + "px";
+
+      signSpace.appendChild(signImg);
+    }
+
+    signoff.appendChild(signSpace);
 
     signoff.appendChild(
       el(

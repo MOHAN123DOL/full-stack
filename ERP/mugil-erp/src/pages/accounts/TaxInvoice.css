@@ -725,3 +725,183 @@ body,
     justify-content: flex-end;
   }
 }
+/* =========================================================
+   DYNAMIC ITEM COLUMNS (Tax Invoice only)
+   Scoped to .ti-items-table so the shared rules above and the
+   other ERP form stylesheets keep working unchanged.
+   ========================================================= */
+
+.ti-items-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.ti-column-count {
+  font-size: 13px;
+  color: #64748b;
+}
+
+.ti-column-errors {
+  margin-bottom: 10px;
+}
+
+.form-table.ti-items-table tbody td:nth-child(n) {
+  min-width: 0;
+}
+
+.form-table.ti-items-table .ti-col-sno {
+  width: 50px;
+}
+
+.form-table.ti-items-table tbody td.ti-col-description {
+  min-width: 220px;
+}
+
+.form-table.ti-items-table tbody td.ti-col-custom,
+.form-table.ti-items-table tbody td.ti-col-hsn {
+  min-width: 130px;
+}
+
+.form-table.ti-items-table tbody td.ti-col-quantity,
+.form-table.ti-items-table tbody td.ti-col-unit {
+  min-width: 90px;
+}
+
+.form-table.ti-items-table tbody td.ti-col-rate,
+.form-table.ti-items-table tbody td.ti-col-amount {
+  min-width: 120px;
+}
+
+.form-table.ti-items-table .form-textarea {
+  min-width: 160px;
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 13px;
+  white-space: pre-wrap;
+}
+
+/* ----- Manage Columns dialog ----- */
+.cm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(15, 23, 42, 0.55);
+}
+
+.cm-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(880px, 100%);
+  max-height: 92vh;
+  background: #ffffff;
+  border-radius: 12px;
+  box-shadow: 0 20px 60px rgba(15, 23, 42, 0.3);
+  outline: none;
+}
+
+.cm-header,
+.cm-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 14px 20px;
+}
+
+.cm-header {
+  border-bottom: 2px solid #eef2f6;
+}
+
+.cm-header h3 {
+  font-size: 18px;
+  color: #0f172a;
+}
+
+.cm-count {
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.cm-body {
+  padding: 8px 20px 16px;
+  overflow-y: auto;
+}
+
+.cm-row {
+  display: grid;
+  grid-template-columns: auto minmax(160px, 1fr) 140px 100px 130px 90px;
+  gap: 10px;
+  align-items: end;
+  padding: 10px 0;
+  border-bottom: 1px solid #eef2f6;
+}
+
+.cm-move {
+  display: flex;
+  gap: 4px;
+}
+
+.cm-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+}
+
+.cm-required {
+  align-self: center;
+  font-size: 12px;
+  color: #64748b;
+  text-align: center;
+}
+
+.cm-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 0 8px;
+}
+
+.cm-add .form-input {
+  width: auto;
+  flex: 1 1 180px;
+}
+
+.cm-total {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: #334155;
+}
+
+.cm-footer {
+  border-top: 2px solid #eef2f6;
+}
+
+.cm-footer-right {
+  display: flex;
+  gap: 8px;
+}
+
+@media (max-width: 768px) {
+  .cm-row {
+    grid-template-columns: 1fr 1fr;
+  }
+  .cm-field-label {
+    grid-column: 1 / -1;
+  }
+}

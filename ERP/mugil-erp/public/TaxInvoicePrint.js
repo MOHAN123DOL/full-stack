@@ -6,13 +6,22 @@
    PUBLIC API
      window.generateTaxInvoicePrint(data)
 
-   PDF SAVE + STATUS CONFIRM
-     On "Save" or "Print / Save as PDF":
-       1. Render .tip-pages → PDF blob via html2pdf.js (lazy-loaded).
-       2. Download the PDF locally.
-       3. POST the same blob to:
+   SAVE / DOWNLOAD PDF  (confirms the invoice)
+     1. "Save / Download PDF" opens the Save Document popup. No request is
+        made by opening or closing it.
+     2. "Save As" opens the native file picker (where supported), renders
+        .tip-pages to a PDF blob via html2pdf.js and writes the file.
+     3. Only after the file is written, the SAME blob is POSTed to
              /api/erp/tax-invoices/<invoiceNumber>/confirm/
-       4. Toolbar status text reflects the confirmed state.
+     Without the File System Access API the browser downloads the file and
+     the user confirms explicitly, because a download cannot be verified.
+
+   PRINT
+     "Print" opens the browser print dialog. It does not confirm.
+
+   COLUMNS
+     data.columnConfig and data.maxColumns come from the React form
+     (Taxinvoiceform.jsx). Nothing about the columns is hardcoded here.
 
    AUTHENTICATION
      HttpOnly refresh cookie + csrftoken cookie (same as PO/Quotation/DC print).
@@ -23,6 +32,7 @@
 
   var PAYLOAD_KEY = "tip-print-payload-v1";
   var ROOT_ID = "tip-print-app-root";
+  var DOCUMENT_TYPE = "Tax Invoice";
 
   /* =======================================================================
      PDF / CONFIRM CONFIG
@@ -45,11 +55,16 @@
     marginTop: 8,
     marginLeft: 8,
     marginRight: 8,
-    marginBottom: 6,
-    footerGap: 2,
+    /* Donation row sits 4 mm lower (6 -> 2 mm from the page edge). footerGap
+       grows by the same 4 mm so the content area above is unchanged. */
+    marginBottom: 2,
+    footerGap: 6,
     headerGap: 0,
   };
 
+  var SIGNATURE_SRC = "/rajappa-sign.jpg";
+  var SIGNATURE_ERROR =
+    "Unable to load the digital signature. Please check the signature image or switch to manual signature mode.";
   var LOGO_LEFT_SRC = "/mugil-logo.png";
   var LOGO_RIGHT_SRC = "/globe-logo.png";
 
@@ -128,6 +143,47 @@
     return qty * rate;
   }
 
+  function decodeImage(img) {
+    if (typeof img.decode !== "function") return Promise.resolve();
+    return img.decode().catch(function () {});
+  }
+
+  function waitForFonts() {
+    return document.fonts && document.fonts.ready
+      ? document.fonts.ready
+      : Promise.resolve();
+  }
+
+  /*
+   * "contain" fitting done in JavaScript: every logo gets explicit pixel
+   * width/height/offset inside its fixed box, so the preview, the PDF clone
+   * (html2canvas ignores object-fit) and print all use the same geometry.
+   * The container must be attached to the document.
+   */
+  function fitLogos(container) {
+    Array.prototype.forEach.call(
+      container.querySelectorAll(".tip-logo-box"),
+      function (box) {
+        var img = box.querySelector("img");
+        if (!img || !img.naturalWidth || !img.naturalHeight) return;
+
+        var boxWidth = box.clientWidth;
+        var boxHeight = box.clientHeight;
+        var scale = Math.min(
+          boxWidth / img.naturalWidth,
+          boxHeight / img.naturalHeight
+        );
+        var width = img.naturalWidth * scale;
+        var height = img.naturalHeight * scale;
+
+        img.style.width = width.toFixed(2) + "px";
+        img.style.height = height.toFixed(2) + "px";
+        img.style.left = ((boxWidth - width) / 2).toFixed(2) + "px";
+        img.style.top = ((boxHeight - height) / 2).toFixed(2) + "px";
+      }
+    );
+  }
+
   function waitForImages(container) {
     var imgs = container.querySelectorAll
       ? container.querySelectorAll("img")
@@ -142,7 +198,7 @@
       pending.map(function (img) {
         return new Promise(function (resolve) {
           if (img.complete) {
-            resolve();
+            decodeImage(img).then(resolve);
             return;
           }
           var settled = false;
@@ -151,7 +207,7 @@
             settled = true;
             img.removeEventListener("load", settle);
             img.removeEventListener("error", settle);
-            resolve();
+            decodeImage(img).then(resolve);
           }
           img.addEventListener("load", settle);
           img.addEventListener("error", settle);
@@ -244,8 +300,8 @@
           "செ" breaks into a bare vowel sign (drawn with a dotted circle) and a
           displaced consonant, and the footer tagline came out scrambled.
           The footer tagline has letter-spacing: 0.5px.
-       5. html2canvas also ignores CSS object-fit, so logos/icons that rely on
-          "object-fit: contain" inside a fixed box are stretched in the PDF.
+       5. html2canvas also ignores CSS object-fit. Logos therefore do not use
+          it: see fitLogos(), which sets their exact size on the live page.
 
      The fix is to export from a private host whose geometry matches the
      strips exactly:
@@ -260,8 +316,6 @@
          the same spacing applied as a margin, and letter-spacing is set to 0
          on that element. html2canvas then draws each complete cluster with
          correct shaping and the spacing seen in the preview is preserved.
-       - Images that use object-fit are replaced, in the copy only, by a
-         same-size <div> with the equivalent background-size/position.
        - The window is scrolled to the top while capturing, then restored.
        - Safety net: surplus trailing PDF pages beyond the number of
          .tip-page elements are deleted.
@@ -368,72 +422,6 @@
     }
   }
 
-  /*
-   * html2canvas 1.4.1 ignores object-fit and stretches the image to its box.
-   */
-  function replaceObjectFitImages(liveRoot, cloneRoot) {
-    var liveImages = liveRoot.querySelectorAll("img");
-    var cloneImages = cloneRoot.querySelectorAll("img");
-
-    Array.prototype.forEach.call(liveImages, function (liveImage, index) {
-      var cloneImage = cloneImages[index];
-
-      if (!cloneImage || !cloneImage.parentNode) return;
-
-      var style = window.getComputedStyle(liveImage);
-      var fit = style.objectFit;
-
-      if (!fit || fit === "fill") return;
-
-      var boxWidth = parseFloat(style.width) || 0;
-      var boxHeight = parseFloat(style.height) || 0;
-
-      var backgroundSize = "contain";
-
-      if (fit === "cover") {
-        backgroundSize = "cover";
-      } else if (fit === "none") {
-        backgroundSize = "auto";
-      } else if (fit === "scale-down") {
-        backgroundSize =
-          liveImage.naturalWidth > boxWidth ||
-          liveImage.naturalHeight > boxHeight
-            ? "contain"
-            : "auto";
-      }
-
-      var source = (liveImage.currentSrc || liveImage.src || "").replace(
-        /"/g,
-        "%22"
-      );
-
-      var replacement = document.createElement("div");
-
-      replacement.setAttribute("role", "img");
-      replacement.setAttribute("aria-label", liveImage.alt || "");
-
-      replacement.style.display =
-        style.display === "inline" ? "block" : style.display;
-      replacement.style.boxSizing = "border-box";
-      replacement.style.width = style.width;
-      replacement.style.height = style.height;
-      replacement.style.marginTop = style.marginTop;
-      replacement.style.marginRight = style.marginRight;
-      replacement.style.marginBottom = style.marginBottom;
-      replacement.style.marginLeft = style.marginLeft;
-      replacement.style.flexGrow = style.flexGrow;
-      replacement.style.flexShrink = style.flexShrink;
-      replacement.style.alignSelf = style.alignSelf;
-      replacement.style.visibility = style.visibility;
-      replacement.style.backgroundImage = 'url("' + source + '")';
-      replacement.style.backgroundRepeat = "no-repeat";
-      replacement.style.backgroundSize = backgroundSize;
-      replacement.style.backgroundPosition = style.objectPosition || "50% 50%";
-
-      cloneImage.parentNode.replaceChild(replacement, cloneImage);
-    });
-  }
-
   function buildPdfExportHost(livePages, exportWidthPx, pagePitchCssPx) {
     var host = document.createElement("div");
 
@@ -452,12 +440,8 @@
     livePages.forEach(function (livePage) {
       var copy = livePage.cloneNode(true);
 
-      /* Both walk live + clone in parallel, so run them before the clone is
-         modified structurally by anything else. Order matters: text first,
-         images second (neither changes element indexes the other relies on,
-         but each only touches its own nodes). */
+      /* Walks live + clone in parallel, so run it before other changes. */
       preserveComplexScriptSpacing(livePage, copy);
-      replaceObjectFitImages(livePage, copy);
 
       copy.style.margin = "0";
       copy.style.border = "0";
@@ -476,7 +460,12 @@
   }
 
   function buildPdfBlob(sourceElement, filename) {
-    return loadHtml2Pdf().then(function (html2pdf) {
+    return Promise.all([
+      loadHtml2Pdf(),
+      waitForFonts(),
+      sourceElement ? waitForImages(sourceElement) : null,
+    ]).then(function (results) {
+      var html2pdf = results[0];
       if (!sourceElement) {
         throw new Error(
           "PDF generation failed: source element was not found."
@@ -646,9 +635,10 @@
   }
 
   /* =======================================================================
-     DOWNLOAD HELPER
+     SAVE HELPERS
      ======================================================================= */
 
+  /* Fallback only: the BROWSER decides where an anchor download goes. */
   function downloadBlob(blob, filename) {
     var url = URL.createObjectURL(blob);
     var link = document.createElement("a");
@@ -660,6 +650,309 @@
     setTimeout(function () {
       URL.revokeObjectURL(url);
     }, 4000);
+  }
+
+  function supportsSavePicker() {
+    return (
+      typeof window.showSaveFilePicker === "function" &&
+      window.isSecureContext === true &&
+      window.self === window.top
+    );
+  }
+
+  function sanitizeFilename(value) {
+    var name = String(value || "")
+      .replace(/\.pdf\s*$/i, "")
+      .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "-")
+      .replace(/^[\s.-]+|[\s.]+$/g, "")
+      .slice(0, 150);
+    return name ? name + ".pdf" : "";
+  }
+
+  /* Resolves only after the file has been committed to disk. */
+  function writeToHandle(handle, blob) {
+    return handle.createWritable().then(function (writable) {
+      return writable
+        .write(blob)
+        .then(function () {
+          return writable.close();
+        })
+        .catch(function (error) {
+          return Promise.resolve(writable.abort())
+            .catch(function () {})
+            .then(function () {
+              throw error;
+            });
+        });
+    });
+  }
+
+  var toastTimer = null;
+  function showToast(message, isError) {
+    var toast = document.getElementById("tip-toast");
+    if (!toast) return;
+    clearTimeout(toastTimer);
+    toast.textContent = message;
+    toast.classList.toggle("tip-toast--error", !!isError);
+    toast.hidden = false;
+    toastTimer = setTimeout(
+      function () {
+        toast.hidden = true;
+      },
+      isError ? 8000 : 4000
+    );
+  }
+
+  /* =======================================================================
+     SAVE DOCUMENT POPUP 
+     options.generate(): Promise<Blob>
+     options.onSaved(blob, verified): called only after a save/download
+     ======================================================================= */
+
+  /* Added from script so TaxInvoicePrint.html needs no change. Appended to
+     <body>, outside the page container, so it is never in the PDF capture. */
+  var SAVE_DIALOG_HTML = `
+<div id="tip-save-modal" class="tip-modal" data-html2canvas-ignore="true" hidden>
+    <div class="tip-modal__dialog" role="dialog" aria-modal="true" aria-labelledby="tip-save-title">
+      <div class="tip-modal__header">
+        <h2 id="tip-save-title">Save Document</h2>
+        <button type="button" id="tip-save-close" class="tip-modal__close" aria-label="Close">&times;</button>
+      </div>
+      <div class="tip-modal__body">
+        <dl class="tip-modal__facts">
+          <dt>Document type</dt>
+          <dd id="tip-save-doctype"></dd>
+          <dt>Document number</dt>
+          <dd id="tip-save-docnumber"></dd>
+        </dl>
+        <label class="tip-modal__label" for="tip-save-filename">Filename</label>
+        <input type="text" id="tip-save-filename" class="tip-modal__input" autocomplete="off" spellcheck="false" />
+        <p class="tip-modal__format">File format: PDF (.pdf)</p>
+        <p id="tip-save-note" class="tip-modal__note" hidden></p>
+        <p id="tip-save-error" class="tip-modal__error" role="alert" hidden></p>
+        <div id="tip-save-progress" class="tip-modal__progress" role="status" hidden>
+          <span class="tip-spinner" aria-hidden="true"></span>
+          <span>Preparing your PDF&hellip;</span>
+        </div>
+      </div>
+      <div class="tip-modal__footer">
+        <button type="button" id="tip-save-cancel" class="tip-btn tip-btn--ghost">Cancel</button>
+        <button type="button" id="tip-save-confirm" class="tip-btn tip-btn--primary">Save As</button>
+      </div>
+    </div>
+  </div>
+  <div id="tip-toast" class="tip-toast" role="status" aria-live="polite" data-html2canvas-ignore="true" hidden></div>
+`;
+
+  function createSaveDialog(options) {
+    if (!document.getElementById("tip-save-modal")) {
+      document.body.insertAdjacentHTML("beforeend", SAVE_DIALOG_HTML);
+    }
+
+    function byId(id) {
+      return document.getElementById(id);
+    }
+
+    var modal = byId("tip-save-modal");
+    var input = byId("tip-save-filename");
+    var confirmBtn = byId("tip-save-confirm");
+    var cancelBtn = byId("tip-save-cancel");
+    var closeBtn = byId("tip-save-close");
+    var note = byId("tip-save-note");
+    var errorBox = byId("tip-save-error");
+    var progress = byId("tip-save-progress");
+
+    var busy = false;
+    var isOpen = false;
+    var hideTimer = null;
+    var returnFocus = null;
+    var usePicker = supportsSavePicker();
+
+    byId("tip-save-doctype").textContent = options.documentType;
+    byId("tip-save-docnumber").textContent = options.documentNumber;
+
+    function setError(message) {
+      errorBox.textContent = message || "";
+      errorBox.hidden = !message;
+    }
+
+    function setBusy(value) {
+      busy = value;
+      confirmBtn.disabled = value;
+      cancelBtn.disabled = value;
+      closeBtn.disabled = value;
+      input.disabled = value;
+      progress.hidden = !value;
+    }
+
+    function renderMode() {
+      confirmBtn.textContent = usePicker ? "Save As" : "Download PDF";
+      note.hidden = usePicker;
+      note.textContent = usePicker
+        ? ""
+        : "This browser or page cannot open a Save As window. The PDF will be " +
+          "downloaded, and your browser's settings decide where it goes (turn on " +
+          '"Ask where to save each file" there if you want to choose).';
+    }
+
+    function open() {
+      if (isOpen) return;
+      isOpen = true;
+      returnFocus = document.activeElement;
+      clearTimeout(hideTimer);
+      usePicker = supportsSavePicker();
+      setError("");
+      setBusy(false);
+      renderMode();
+      input.value = sanitizeFilename(options.documentNumber) || "document.pdf";
+      modal.hidden = false;
+      void modal.offsetWidth; /* restart the opening transition */
+      modal.classList.add("is-open");
+      input.focus();
+      input.setSelectionRange(0, input.value.length - 4);
+    }
+
+    function close() {
+      if (!isOpen || busy) return;
+      isOpen = false;
+      modal.classList.remove("is-open");
+      hideTimer = setTimeout(function () {
+        modal.hidden = true;
+      }, 200);
+      if (returnFocus && returnFocus.focus) returnFocus.focus();
+    }
+
+    function finish(blob, verified) {
+      setBusy(false);
+      close();
+      options.onSaved(blob, verified);
+    }
+
+    function fail(error, message) {
+      console.error("[TaxInvoicePrint] Save failed:", error);
+      setBusy(false);
+      setError(
+        message + (error && error.message ? " (" + error.message + ")" : "")
+      );
+    }
+
+    function saveWithPicker(filename) {
+      var picked;
+
+      /* Must run synchronously inside the click, before PDF generation. A
+         new picker every time: no file handle is ever kept. */
+      try {
+        picked = window.showSaveFilePicker({
+          suggestedName: filename,
+          types: [
+            {
+              description: "PDF document",
+              accept: { "application/pdf": [".pdf"] },
+            },
+          ],
+          excludeAcceptAllOption: true,
+        });
+      } catch (error) {
+        picked = Promise.reject(error);
+      }
+
+      setBusy(true);
+
+      picked.then(
+        function (handle) {
+          options
+            .generate()
+            .then(function (blob) {
+              return writeToHandle(handle, blob).then(function () {
+                finish(blob, true);
+              });
+            })
+            .catch(function (error) {
+              fail(
+                error,
+                "The PDF was not saved and the invoice was not confirmed. If an empty file was created, delete it and try again."
+              );
+            });
+        },
+        function (error) {
+          setBusy(false);
+          if (error && error.name === "AbortError") return; /* user cancelled */
+          if (
+            error &&
+            (error.name === "SecurityError" || error.name === "NotAllowedError")
+          ) {
+            usePicker = false;
+            renderMode();
+            return;
+          }
+          fail(error, "The Save As window could not be opened.");
+        }
+      );
+    }
+
+    function saveWithDownload(filename) {
+      setBusy(true);
+      options
+        .generate()
+        .then(function (blob) {
+          downloadBlob(blob, filename);
+          finish(blob, false);
+        })
+        .catch(function (error) {
+          fail(error, "The PDF could not be generated.");
+        });
+    }
+
+    function submit() {
+      if (busy || !isOpen) return;
+      setError("");
+      var filename = sanitizeFilename(input.value);
+      if (!filename) {
+        setError("Enter a filename.");
+        input.focus();
+        return;
+      }
+      input.value = filename;
+      if (usePicker) saveWithPicker(filename);
+      else saveWithDownload(filename);
+    }
+
+    confirmBtn.addEventListener("click", submit);
+    cancelBtn.addEventListener("click", close);
+    closeBtn.addEventListener("click", close);
+    modal.addEventListener("click", function (event) {
+      if (event.target === modal) close();
+    });
+    input.addEventListener("keydown", function (event) {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        submit();
+      }
+    });
+    document.addEventListener("keydown", function (event) {
+      if (!isOpen) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        close();
+        return;
+      }
+      if (event.key !== "Tab") return;
+
+      var focusable = [closeBtn, input, cancelBtn, confirmBtn].filter(
+        function (node) {
+          return !node.disabled;
+        }
+      );
+      if (!focusable.length) return;
+      var index = focusable.indexOf(document.activeElement);
+      var step = event.shiftKey ? -1 : 1;
+      event.preventDefault();
+      focusable[
+        (index + step + focusable.length) % focusable.length
+      ].focus();
+    });
+
+    return { open: open };
   }
 
   /* ============================ PUBLIC ENTRY POINT ============================ */
@@ -729,19 +1022,70 @@
       return;
     }
 
-    buildDocument(root, payload.data).catch(function (err) {
-      console.error("[TaxInvoicePrint] Failed to build invoice:", err);
-      root.appendChild(
-        el(
-          "p",
-          "tip-error",
-          "Something went wrong while preparing this invoice for print. Please go back and try again."
-        )
-      );
-    });
+    /* The payload stays in memory so "Retry" can rebuild without the form. */
+    function run() {
+      root.innerHTML = "";
+      buildDocument(root, payload.data).catch(function (err) {
+        console.error("[TaxInvoicePrint] Failed to build invoice:", err);
+        root.innerHTML = "";
+        var message = el("p", "tip-error");
+        message.textContent =
+          (err && err.userMessage) ||
+          "Something went wrong while preparing this invoice for print. Please go back and try again.";
+        root.appendChild(message);
+
+        if (err && err.retryable) {
+          var retry = el("button", "tip-btn tip-btn--primary", "Retry");
+          retry.type = "button";
+          retry.addEventListener("click", run);
+          var back = el("button", "tip-btn tip-btn--ghost", "Close");
+          back.type = "button";
+          back.addEventListener("click", function () {
+            window.close();
+          });
+          var actions = el("div", "tip-error-actions");
+          actions.appendChild(retry);
+          actions.appendChild(back);
+          message.appendChild(actions);
+        }
+      });
+    }
+    run();
   });
 
   /* ============================ BLOCK BUILDERS ============================ */
+
+  function signatureError() {
+    var error = new Error("Signature image failed to load.");
+    error.userMessage = SIGNATURE_ERROR;
+    error.retryable = true;
+    return error;
+  }
+
+  function loadSignatureImage() {
+    return new Promise(function (resolve, reject) {
+      var img = new Image();
+      var timer = setTimeout(fail, 10000);
+      function fail() {
+        clearTimeout(timer);
+        reject(signatureError());
+      }
+      img.onload = function () {
+        clearTimeout(timer);
+        if (img.naturalWidth > 0) resolve();
+        else fail();
+      };
+      img.onerror = fail;
+      img.src = SIGNATURE_SRC;
+    });
+  }
+
+  function logoBoxHtml(modifier, src, alt) {
+    return (
+      '<div class="tip-logo-box ' + modifier + '"><img src="' + src +
+      '" alt="' + alt + '" /></div>'
+    );
+  }
 
   function buildHeaderNode(company) {
     var wrap = el("div", "tip-header");
@@ -772,7 +1116,11 @@
     var row2 = el("tr");
 
     var logoLeftTd = el("td", "tip-h-logo tip-h-logo--left");
-    logoLeftTd.innerHTML = '<img src="' + LOGO_LEFT_SRC + '" alt="Logo" />';
+    logoLeftTd.innerHTML = logoBoxHtml(
+      "tip-logo-box--header",
+      LOGO_LEFT_SRC,
+      "Logo"
+    );
 
     var companyTd = el("td", "tip-h-company");
     var worksLine1 =
@@ -794,7 +1142,11 @@
         : "");
 
     var logoRightTd = el("td", "tip-h-logo tip-h-logo--right");
-    logoRightTd.innerHTML = '<img src="' + LOGO_RIGHT_SRC + '" alt="Logo" />';
+    logoRightTd.innerHTML = logoBoxHtml(
+      "tip-logo-box--header",
+      LOGO_RIGHT_SRC,
+      "Logo"
+    );
 
     row2.appendChild(logoLeftTd);
     row2.appendChild(companyTd);
@@ -810,19 +1162,13 @@
   function buildFooterNode() {
     var wrap = el("div", "tip-footer");
 
-    var bloodLogo = el("img", "tip-footer__logo tip-footer__logo--blood");
-    bloodLogo.src = FOOTER_BLOOD_SRC;
-    bloodLogo.alt = "Blood Donation";
-
-    var tagline = el("p", "tip-footer__tagline", escapeHtml(DEFAULT_TAGLINE));
-
-    var eyeLogo = el("img", "tip-footer__logo tip-footer__logo--eye");
-    eyeLogo.src = FOOTER_EYE_SRC;
-    eyeLogo.alt = "Eye Donation";
-
-    wrap.appendChild(bloodLogo);
-    wrap.appendChild(tagline);
-    wrap.appendChild(eyeLogo);
+    /* Image order is unchanged from the original footer. */
+    wrap.innerHTML =
+      logoBoxHtml("tip-logo-box--footer", FOOTER_BLOOD_SRC, "Blood Donation") +
+      '<p class="tip-footer__tagline">' +
+      escapeHtml(DEFAULT_TAGLINE) +
+      "</p>" +
+      logoBoxHtml("tip-logo-box--footer", FOOTER_EYE_SRC, "Eye Donation");
     return wrap;
   }
 
@@ -927,89 +1273,247 @@
     return table;
   }
 
-  function buildItemsTableHeaderRow() {
-    return el(
-      "tr",
-      "",
-      '<th class="tip-col-sno">SL.NO</th>' +
-        '<th class="tip-col-desc">Description of Goods</th>' +
-        '<th class="tip-col-hsn">HSN / SAC</th>' +
-        '<th class="tip-col-qty">Quantity</th>' +
-        '<th class="tip-col-rate">Rate</th>' +
-        '<th class="tip-col-amt">Amount Rs</th>'
+  /* ---------------------- dynamic items table ---------------------- */
+
+  var COLUMN_TYPES = ["text", "multiline", "number", "decimal", "date"];
+  var ALIGNMENTS = ["default", "left", "center", "right"];
+
+  /* Returns the ordered columns, or throws with a message for the user.
+     Never drops columns to make an invalid configuration fit. */
+  function resolveColumns(data) {
+    var list = data.columnConfig;
+    var max = Number(data.maxColumns);
+
+    function invalid(message) {
+      var error = new Error(message);
+      error.userMessage = message;
+      throw error;
+    }
+
+    if (!Array.isArray(list) || !list.length || !max) {
+      invalid(
+        "The column configuration is missing. Go back to the form and preview the invoice again."
+      );
+    }
+    if (list.length > max) {
+      invalid(
+        "Maximum " + max + " columns are allowed for this document. Remove an existing optional column before adding a new column."
+      );
+    }
+
+    var seen = Object.create(null);
+    var total = 0;
+    list.forEach(function (column) {
+      var valid =
+        column &&
+        /^[A-Za-z0-9_]{1,64}$/.test(column.key) &&
+        /^[A-Za-z0-9_]{1,64}$/.test(column.id) &&
+        !seen["k:" + column.key] &&
+        !seen["i:" + column.id] &&
+        COLUMN_TYPES.indexOf(column.type) !== -1 &&
+        ALIGNMENTS.indexOf(column.align) !== -1 &&
+        Number(column.width) > 0;
+      if (!valid) invalid("The column configuration is invalid.");
+      seen["k:" + column.key] = seen["i:" + column.id] = true;
+      total += Number(column.width);
+    });
+    if (Math.abs(total - 100) > 0.05) {
+      invalid("Column widths must total 100%.");
+    }
+    if (!seen["k:amount"]) invalid("The Amount column is missing.");
+
+    return list.slice().sort(function (a, b) {
+      return (a.order || 0) - (b.order || 0);
+    });
+  }
+
+  function columnClassName(column) {
+    return (
+      "tip-col-" + (column.custom ? "custom" : column.key) +
+      " tip-type-" + column.type +
+      " tip-align-" + (column.align === "default" ? "left" : column.align)
     );
   }
 
-  function buildItemRow(item, idx) {
-    var qty = pick(item, ["quantity", "qty"], "—");
-    var unit = pick(item, ["unit"], "");
-    var qtyDisplay = unit ? qty + " " + unit : qty;
-    return el(
-      "tr",
-      "",
-      '<td class="tip-col-sno">' +
-        (idx + 1) +
-        '</td><td class="tip-col-desc">' +
-        escapeHtml(pick(item, ["description", "name"], "—")) +
-        '</td><td class="tip-col-hsn">' +
-        escapeHtml(pick(item, ["hsn", "hsnSac", "sac"], "—")) +
-        '</td><td class="tip-col-qty">' +
-        escapeHtml(qtyDisplay) +
-        '</td><td class="tip-col-rate">' +
-        fmtINR(pick(item, ["rate", "price", "unitRate"], 0)) +
-        '</td><td class="tip-col-amt">' +
-        fmtINR(getItemAmount(item)) +
-        "</td>"
-    );
+  function makeCell(tag, className, text) {
+    var cell = document.createElement(tag);
+    cell.className = className;
+    cell.textContent = text;
+    return cell;
   }
 
-  function buildEmptyRow() {
-    return el("tr", "tip-empty-row", '<td colspan="6">No items added</td>');
+  function createItemsTable(columns) {
+    var table = el("table", "tip-items-table");
+    var colgroup = el("colgroup");
+    columns.forEach(function (column) {
+      var col = document.createElement("col");
+      col.style.width = Number(column.width) + "%";
+      colgroup.appendChild(col);
+    });
+    table.appendChild(colgroup);
+    return table;
   }
 
-  function buildTotalRow(subtotal) {
-    return el(
-      "tr",
-      "tip-total-row",
-      '<td class="tip-col-sl"></td>' +
-        '<td class="tip-col-desc"></td>' +
-        '<td class="tip-col-hsn"></td>' +
-        '<td class="tip-col-qty"></td>' +
-        '<td class="tip-col-rate tip-total-label">Total</td>' +
-        '<td class="tip-col-amt">' +
-        fmtINR(subtotal) +
-        "</td>"
-    );
+  function buildItemsTableHeaderRow(columns) {
+    var tr = el("tr");
+    columns.forEach(function (column) {
+      var className = "tip-col-" + (column.custom ? "custom" : column.key);
+      if (column.align !== "default") className += " tip-align-" + column.align;
+      tr.appendChild(makeCell("th", className, column.label));
+    });
+    return tr;
   }
 
-  var ITEM_COL_CLASSES = [
-    "tip-col-sno",
-    "tip-col-desc",
-    "tip-col-hsn",
-    "tip-col-qty",
-    "tip-col-rate",
-    "tip-col-amt",
-  ];
+  function itemCellText(item, column, idx) {
+    if (column.custom) {
+      var value = item.customFields ? item.customFields[column.key] : "";
+      if (value === undefined || value === null || value === "") return "—";
+      if (column.type === "date") {
+        var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+        if (m) return m[3] + "." + m[2] + "." + m[1];
+      }
+      return String(value);
+    }
 
-  function buildFillerRow(heightPx) {
+    switch (column.key) {
+      case "sno":
+        return String(idx + 1);
+      case "description":
+        return String(pick(item, ["description", "name"], "—"));
+      case "hsn":
+        return String(pick(item, ["hsn", "hsnSac", "sac"], "—"));
+      case "quantity": {
+        var qty = pick(item, ["quantity", "qty"], "—");
+        var unit = pick(item, ["unit"], "");
+        return String(unit ? qty + " " + unit : qty);
+      }
+      case "rate":
+        return fmtINR(pick(item, ["rate", "price", "unitRate"], 0));
+      case "amount":
+        return fmtINR(getItemAmount(item));
+      default:
+        return "—";
+    }
+  }
+
+  function buildItemRow(columns, texts) {
+    var tr = el("tr");
+    columns.forEach(function (column, i) {
+      tr.appendChild(makeCell("td", columnClassName(column), texts[i]));
+    });
+    return tr;
+  }
+
+  function buildEmptyRow(columns) {
+    var tr = el("tr", "tip-empty-row", "<td>No items added</td>");
+    tr.firstChild.colSpan = columns.length;
+    return tr;
+  }
+
+  function buildTotalRow(columns, subtotal) {
+    var amountIndex = 0;
+    columns.forEach(function (column, i) {
+      if (column.key === "amount") amountIndex = i;
+    });
+    var labelIndex = amountIndex >= 2 ? amountIndex - 1 : amountIndex + 1;
+
+    var tr = el("tr", "tip-total-row");
+    columns.forEach(function (column, i) {
+      var text = "";
+      if (i === amountIndex) text = fmtINR(subtotal);
+      else if (i === labelIndex) text = "Total";
+      tr.appendChild(makeCell("td", columnClassName(column), text));
+    });
+    return tr;
+  }
+
+  function buildFillerRow(columns, heightPx) {
     var tr = el("tr", "tip-filler-row");
     var h = Math.max(0, heightPx) + "px";
-    ITEM_COL_CLASSES.forEach(function (cls) {
-      var td = document.createElement("td");
-      td.className = cls;
+    columns.forEach(function (column) {
+      var td = makeCell("td", columnClassName(column), "");
       td.style.height = h;
       tr.appendChild(td);
     });
     return tr;
   }
 
-  function buildWordsTaxTableNode(totals, formData) {
+  /* Words, whitespace and (for very long words) whole grapheme clusters. */
+  function tokenize(text) {
+    var tokens = [];
+    text.split(/(\s+)/).forEach(function (part) {
+      if (!part) return;
+      if (part.length <= 30) tokens.push(part);
+      else Array.prototype.push.apply(tokens, splitIntoClusters(part) || Array.from(part));
+    });
+    return tokens;
+  }
+
+  /* A row taller than a whole page is continued over several rows so that
+     nothing is clipped. fits(texts) measures a candidate row. */
+  function splitTallRow(columns, texts, fits) {
+    var splittable = columns.map(function (column) {
+      return column.key === "description" || column.key === "hsn" ||
+        (column.custom && (column.type === "text" || column.type === "multiline"));
+    });
+    var tokens = texts.map(function (text, i) {
+      return splittable[i] ? tokenize(text) : [];
+    });
+    var parts = [];
+    var first = true;
+
+    function candidate(count) {
+      return columns.map(function (column, i) {
+        if (splittable[i]) return tokens[i].slice(0, count).join("");
+        return first ? texts[i] : "";
+      });
+    }
+
+    function longest() {
+      return Math.max.apply(null, tokens.map(function (t) { return t.length; }));
+    }
+
+    do {
+      var low = 1;
+      var high = Math.max(1, longest());
+      while (low < high) {
+        var mid = Math.ceil((low + high) / 2);
+        if (fits(candidate(mid))) low = mid;
+        else high = mid - 1;
+      }
+      parts.push(candidate(low));
+      tokens = tokens.map(function (t) { return t.slice(low); });
+      first = false;
+    } while (longest() > 0);
+
+    return parts;
+  }
+
+  /* Tax columns line up with Rate/Amount when those are the last columns. */
+  function summaryWidths(columns) {
+    var last = columns[columns.length - 1];
+    var previous = columns[columns.length - 2];
+    var value = 17.5;
+    var label = 17.5;
+    if (last && last.key === "amount") {
+      value = Number(last.width);
+      if (previous && previous.width >= 15 && previous.width <= 30) {
+        label = Number(previous.width);
+      }
+    }
+    return [100 - label - value, label, value];
+  }
+
+  function buildWordsTaxTableNode(totals, formData, widths) {
     var table = el("table", "tip-words-table");
     var colgroup = el("colgroup");
     colgroup.innerHTML =
       '<col class="tip-words-column" />' +
       '<col class="tip-tax-label-column" />' +
       '<col class="tip-tax-value-column" />';
+    widths.forEach(function (width, i) {
+      colgroup.children[i].style.width = width + "%";
+    });
     var tbody = el("tbody");
 
     var wordsHtml =
@@ -1121,7 +1625,15 @@
       '<p class="tip-sig-for">For ' +
       escapeHtml(company.name || "") +
       "</p>" +
-      '<div class="tip-sig-space"></div>' +
+      '<div class="tip-sig-space">' +
+      (formData.includeDigitalSignature === true
+        ? logoBoxHtml(
+            "tip-logo-box--signature",
+            SIGNATURE_SRC,
+            "Authorised signature"
+          )
+        : "") +
+      "</div>" +
       '<p class="tip-sig-authorised">Authorised Signature</p>';
     var row3 = el("tr", "tip-bottom-row");
     row3.appendChild(el("td", "", enclLeftHtml));
@@ -1144,6 +1656,12 @@
     var consignee = data.consignee || null;
     var placeOfSupply = data.placeOfSupply || {};
     var totals = data.totals || {};
+    var columns = resolveColumns(data);
+
+    /* Digital signature: the image must load BEFORE anything is measured or
+       rendered. Manual mode never touches the image. */
+    var useDigitalSignature = formData.includeDigitalSignature === true;
+    if (useDigitalSignature) await loadSignatureImage();
 
     var subtotal =
       totals.subtotal !== undefined
@@ -1159,8 +1677,17 @@
       "tip-toolbar__status",
       "Tax Invoice " + escapeHtml(formData.invoiceNumber || "")
     );
-    var saveBtn = el("button", "tip-btn tip-btn--save", "Save");
+    var confirmBtn = el("button", "tip-btn tip-btn--save", "Retry Confirmation");
+    confirmBtn.type = "button";
+    confirmBtn.hidden = true;
+
+    var saveBtn = el("button", "tip-btn tip-btn--primary", "Save / Download PDF");
     saveBtn.type = "button";
+    saveBtn.disabled = true;
+
+    var printBtn = el("button", "tip-btn tip-btn--save", "🖨 Print");
+    printBtn.type = "button";
+    printBtn.disabled = true;
 
     var closeBtn = el("button", "tip-btn tip-btn--ghost", "Close");
     closeBtn.type = "button";
@@ -1168,17 +1695,11 @@
       window.close();
     });
 
-    var printBtn = el(
-      "button",
-      "tip-btn tip-btn--primary",
-      "🖨 Print / Save as PDF"
-    );
-    printBtn.type = "button";
-
     toolbar.appendChild(status);
+    toolbar.appendChild(confirmBtn);
     toolbar.appendChild(saveBtn);
-    toolbar.appendChild(closeBtn);
     toolbar.appendChild(printBtn);
+    toolbar.appendChild(closeBtn);
     root.appendChild(toolbar);
 
     var pagesHost = el("div", "tip-pages");
@@ -1222,7 +1743,7 @@
       includeTotalRow,
       extraFillerHeight
     ) {
-      var t = el("table", "tip-items-table");
+      var t = createItemsTable(columns);
       var thead = el("thead");
       thead.appendChild(headerRow.cloneNode(true));
       t.appendChild(thead);
@@ -1232,12 +1753,12 @@
       });
       var fillerNode = null;
       if (extraFillerHeight && extraFillerHeight > 0) {
-        fillerNode = buildFillerRow(extraFillerHeight);
+        fillerNode = buildFillerRow(columns, extraFillerHeight);
         tbody.appendChild(fillerNode);
       }
       var totalRowNode = null;
       if (includeTotalRow) {
-        totalRowNode = buildTotalRow(subtotal);
+        totalRowNode = buildTotalRow(columns, subtotal);
         tbody.appendChild(totalRowNode);
       }
       t.appendChild(tbody);
@@ -1259,7 +1780,9 @@
     await Promise.all([
       waitForImages(headerNode),
       waitForImages(footerNode),
+      waitForFonts(),
     ]);
+    fitLogos(sandbox);
 
     var headerHeight = measure(headerNode);
     var footerHeight = measure(footerNode);
@@ -1282,9 +1805,9 @@
     var partyTableHeight = measure(partyTableNode);
 
     /* ---- items table pieces ---- */
-    var tableHeaderRow = buildItemsTableHeaderRow();
+    var tableHeaderRow = buildItemsTableHeaderRow(columns);
     var tableHeaderHeight = (function () {
-      var t = el("table", "tip-items-table");
+      var t = createItemsTable(columns);
       var thead = el("thead");
       thead.appendChild(tableHeaderRow);
       t.appendChild(thead);
@@ -1293,24 +1816,64 @@
       return h;
     })();
 
-    var rowNodes = items.length
-      ? items.map(buildItemRow)
-      : [buildEmptyRow()];
-    var rowHeights = rowNodes.map(function (tr) {
+    /* Height a row ADDS to the table. Measuring a lone row would miss its
+       bottom border (the last row has none) and overfill long pages. */
+    function rowHeightOf(tr) {
       return (
-        measureItemsTable(tableHeaderRow, [tr], false, 0) -
-        tableHeaderHeight
+        measureItemsTable(tableHeaderRow, [tr, tr.cloneNode(true)], false, 0) -
+        measureItemsTable(tableHeaderRow, [tr], false, 0)
       );
+    }
+
+    var maxRowHeight = availableHeightPx - tableHeaderHeight - 4;
+    var rowNodes = [];
+    var rowHeights = [];
+
+    function addMeasuredRow(tr) {
+      rowNodes.push(tr);
+      rowHeights.push(rowHeightOf(tr));
+    }
+
+    items.forEach(function (item, idx) {
+      var texts = columns.map(function (column) {
+        return itemCellText(item, column, idx);
+      });
+      var tr = buildItemRow(columns, texts);
+      if (rowHeightOf(tr) <= maxRowHeight) {
+        addMeasuredRow(tr);
+        return;
+      }
+      splitTallRow(columns, texts, function (candidate) {
+        return rowHeightOf(buildItemRow(columns, candidate)) <= maxRowHeight;
+      }).forEach(function (part) {
+        addMeasuredRow(buildItemRow(columns, part));
+      });
     });
+    if (!items.length) addMeasuredRow(buildEmptyRow(columns));
 
     var totalRowHeight =
       measureItemsTable(tableHeaderRow, [], true, 0) - tableHeaderHeight;
 
     /* ---- after-items blocks ---- */
-    var wordsTaxNode = buildWordsTaxTableNode(totals, formData);
+    var wordsTaxNode = buildWordsTaxTableNode(
+      totals,
+      formData,
+      summaryWidths(columns)
+    );
     var wordsTaxHeight = measure(wordsTaxNode);
 
     var bottomBlockNode = buildBottomBlockNode(company, formData);
+    if (useDigitalSignature) {
+      /* Same explicit-size approach as the logos (naturalWidth/Height). */
+      sandbox.appendChild(bottomBlockNode);
+      await waitForImages(bottomBlockNode);
+      var signatureImg = bottomBlockNode.querySelector(".tip-logo-box--signature img");
+      if (!signatureImg || !signatureImg.naturalWidth) {
+        document.body.removeChild(sandbox);
+        throw signatureError();
+      }
+      fitLogos(sandbox);
+    }
     var bottomBlockHeight = measure(bottomBlockNode);
 
     document.body.removeChild(sandbox);
@@ -1333,7 +1896,7 @@
     if (singlePageContentHeight <= availableHeightPx) {
       var leftover = availableHeightPx - singlePageContentHeight;
 
-      var itemsTable = el("table", "tip-items-table");
+      var itemsTable = createItemsTable(columns);
       var thead = el("thead");
       thead.appendChild(tableHeaderRow);
       itemsTable.appendChild(thead);
@@ -1342,9 +1905,9 @@
         tbody.appendChild(r);
       });
       if (leftover > 0.5) {
-        tbody.appendChild(buildFillerRow(leftover));
+        tbody.appendChild(buildFillerRow(columns, leftover));
       }
-      tbody.appendChild(buildTotalRow(subtotal));
+      tbody.appendChild(buildTotalRow(columns, subtotal));
       itemsTable.appendChild(tbody);
 
       pages[0].push(metaTableNode);
@@ -1389,7 +1952,8 @@
       rowNodes.forEach(function (tr, idx) {
         var rh = rowHeights[idx];
         if (remaining - rh < 0) {
-          tableChunks.push(curChunk);
+          /* Never emit a header-only table. */
+          if (curChunk.rows.length) tableChunks.push(curChunk);
           openFreshTablePageIfNeeded(true);
           curChunk = {
             pageIndex: pages.length - 1,
@@ -1416,7 +1980,7 @@
       tableChunks.push(curChunk);
 
       tableChunks.forEach(function (chunk) {
-        var table = el("table", "tip-items-table");
+        var table = createItemsTable(columns);
         var th = el("thead");
         th.appendChild(tableHeaderRow.cloneNode(true));
         table.appendChild(th);
@@ -1425,7 +1989,7 @@
           tb.appendChild(r);
         });
         if (chunk.includeTotal) {
-          tb.appendChild(buildTotalRow(subtotal));
+          tb.appendChild(buildTotalRow(columns, subtotal));
         }
         table.appendChild(tb);
         pages[chunk.pageIndex].push(table);
@@ -1496,78 +2060,102 @@
       (pages.length > 1 ? "s" : "");
 
     /* ===================================================================
-       PDF SAVE + CONFIRM HANDLER
-       -------------------------------------------------------------------
-       Bound to both "Save" and "🖨 Print / Save as PDF".
+       SAVE, CONFIRM AND PRINT
        =================================================================== */
 
-    var pdfBusy = false;
+    var invoiceNumber = String(formData.invoiceNumber || "").trim();
+    var pageSummary = status.textContent;
+    var savedBlob = null;
+    var confirming = false;
+    var confirmed = false;
 
-    function handleSaveAndConfirm() {
-      if (pdfBusy) return;
+    function setStatus(text) {
+      status.textContent = pageSummary + (text ? " — " + text : "");
+    }
 
-      var originalStatusText =
-        "Tax Invoice " +
-        (formData.invoiceNumber || "") +
-        " — " +
-        pages.length +
-        " page" +
-        (pages.length > 1 ? "s" : "");
+    function confirmOnServer() {
+      if (confirming || confirmed || !savedBlob) return;
+      confirming = true;
+      confirmBtn.disabled = true;
+      saveBtn.disabled = true;
+      setStatus("PDF saved locally. Confirming on server…");
 
-      var invoiceNumber = (formData.invoiceNumber || "").trim();
-
-      if (!invoiceNumber) {
-        status.textContent =
-          "Tax Invoice — Save failed (missing invoice number)";
-        window.alert(
-          "Cannot save the PDF: Invoice number is missing."
-        );
-        return;
-      }
-
-      pdfBusy = true;
-      status.textContent = originalStatusText + " — Generating PDF…";
-
-      var filename = "MEI-" + invoiceNumber + ".pdf";
-
-      buildPdfBlob(pagesHost, filename)
-        .then(function (blob) {
-          // 1. Local download — same behaviour as PO/Quotation/DC.
-          downloadBlob(blob, filename);
-
-          status.textContent =
-            originalStatusText + " — Uploading & confirming…";
-
-          // 2. Upload + confirm on the backend.
-          return postPdfToBackend(invoiceNumber, blob, filename);
-        })
+      /* The same blob that was saved, with the original upload filename. */
+      postPdfToBackend(invoiceNumber, savedBlob, "MEI-" + invoiceNumber + ".pdf")
         .then(function () {
-          status.textContent =
-            "Tax Invoice " +
-            (formData.invoiceNumber || "") +
-            " — Confirmed ✓  (PDF saved)";
+          confirmed = true;
+          savedBlob = null;
+          confirmBtn.hidden = true;
+          setStatus("Confirmed ✓");
+          showToast("Invoice confirmed on the server.");
         })
         .catch(function (error) {
-          console.error(
-            "[TaxInvoicePrint] Save / confirm failed:",
-            error
-          );
-
-          status.textContent = originalStatusText + " — Save failed";
-
-          window.alert(
-            "The PDF was downloaded locally, but the Tax Invoice could not be confirmed on the server.\n\n" +
-              (error && error.message
-                ? error.message
-                : "Unknown error.")
+          console.error("[TaxInvoicePrint] Confirm failed:", error);
+          confirmBtn.textContent = "Retry Confirmation";
+          confirmBtn.hidden = false;
+          setStatus("PDF saved locally, NOT confirmed on server");
+          showToast(
+            "Your PDF is saved, but server confirmation failed. Use Retry Confirmation. " +
+              (error && error.message ? error.message : ""),
+            true
           );
         })
         .then(function () {
-          pdfBusy = false;
+          confirming = false;
+          confirmBtn.disabled = false;
+          saveBtn.disabled = false;
         });
     }
 
-    // saveBtn.addEventListener("click", handleSaveAndConfirm);
-    printBtn.addEventListener("click", handleSaveAndConfirm);
+    var saveDialog = createSaveDialog({
+      documentType: DOCUMENT_TYPE,
+      documentNumber: invoiceNumber,
+      generate: function () {
+        return buildPdfBlob(pagesHost, "MEI-" + invoiceNumber + ".pdf");
+      },
+      onSaved: function (blob, verified) {
+        if (confirmed) {
+          showToast(verified ? "PDF saved successfully." : "Download started.");
+          return;
+        }
+        savedBlob = blob;
+        if (verified) {
+          showToast("PDF saved successfully.");
+          confirmOnServer();
+          return;
+        }
+        /* A browser download cannot be verified: let the user confirm. */
+        confirmBtn.textContent = "Confirm Invoice";
+        confirmBtn.hidden = false;
+        setStatus("Download started. Check the file, then click Confirm Invoice");
+        showToast("Download started. Check your browser's downloads.");
+      },
+    });
+
+    saveBtn.addEventListener("click", function () {
+      if (confirming) return;
+      if (!invoiceNumber) {
+        showToast("Cannot save the PDF: Invoice number is missing.", true);
+        return;
+      }
+      saveDialog.open();
+    });
+
+    confirmBtn.addEventListener("click", confirmOnServer);
+
+    printBtn.addEventListener("click", function () {
+      Promise.all([waitForFonts(), waitForImages(pagesHost)]).then(function () {
+        window.print();
+      });
+    });
+
+    window.addEventListener("beforeunload", function (event) {
+      if (!confirming) return;
+      event.preventDefault();
+      event.returnValue = "";
+    });
+
+    saveBtn.disabled = false;
+    printBtn.disabled = false;
   }
 })();

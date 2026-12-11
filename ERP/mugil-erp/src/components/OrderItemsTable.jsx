@@ -79,6 +79,11 @@ const isMoneyCol = (id) => id === "amount" || id === "rate" || id === "total";
  * variant: 'po' (simple columns) | 'quote' (simple rate x qty)
  * mode: 'form' (editable) | 'print' (static, matches the official layout)
  * columns: optional dynamic column definition.
+ *
+ * Column types: text | number | date | dropdown | computed | actions
+ * plus (additive, used by the Quotation "Manage Columns" feature):
+ *   decimal   -> number input that accepts any decimal value
+ *   multiline -> small textarea
  */
 export default function OrderItemsTable({
   variant = "po",
@@ -128,20 +133,17 @@ export default function OrderItemsTable({
     const style = meta.minWidth ? { minWidth: meta.minWidth } : undefined;
     const handleChange = (e) => updateItem(item.id, c.id, e.target.value);
 
-    
-if (c.type === "computed") {
-  const qty = Number(item.qty) || 0;
-  const rate = Number(item.rate) || 0;
-  const total = qty * rate;
+    if (c.type === "computed") {
+      const qty = Number(item.qty) || 0;
+      const rate = Number(item.rate) || 0;
+      const total = qty * rate;
 
-  return (
-    <span className="computed-total">
-      {formatINR(total, { withSymbol: false })}
-    </span>
-  );
-}
-
-
+      return (
+        <span className="computed-total">
+          {formatINR(total, { withSymbol: false })}
+        </span>
+      );
+    }
 
     if (c.type === "dropdown") {
       if (!c.options || !c.options.length) {
@@ -167,6 +169,30 @@ if (c.type === "computed") {
     }
     if (c.type === "date") {
       return <input type="date" value={value} onChange={handleChange} />;
+    }
+    if (c.type === "decimal") {
+      return (
+        <input
+          className="num-input"
+          type="number"
+          step="any"
+          value={value}
+          onChange={handleChange}
+          placeholder={meta.placeholder || "0.00"}
+        />
+      );
+    }
+    if (c.type === "multiline") {
+      return (
+        <textarea
+          className="cell-textarea"
+          rows={2}
+          value={value}
+          onChange={handleChange}
+          placeholder={meta.placeholder || c.label}
+          style={{ minWidth: 160, ...(style || {}) }}
+        />
+      );
     }
     if (c.type === "number") {
       return (
