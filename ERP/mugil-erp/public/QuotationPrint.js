@@ -89,7 +89,7 @@
     regNo: "Udyam Reg No: UDYAM - TN - 27 - 0010156",
     gstin: "GSTIN: 33AHDPR8644K1ZX",
     address:
-      "Unit 1 : 4/211, S.F. No.105, Thanjavur Main Road, Devarayanery, Assor (P.O.), Trichy - 620 015.",
+      "4/211, S.F. No.105, Thanjavur Main Road, Devarayanery, Assor (P.O.), Trichy - 620 015.",
     phones: ["98424-52887", "99446-51887", "89039-52887"],
     email: "mugilengg@gmail.com",
     tagline: "கண்தானம் செய்வீர்!  இரத்ததானம் செய்வீர்!!",
@@ -145,7 +145,6 @@
     header: { w: "--qp-logo-w", h: "--qp-logo-h", fw: 80, fh: 80 },
     eye: { w: "--qp-eye-w", h: "--qp-eye-h", fw: 35, fh: 25 },
     blood: { w: "--qp-blood-w", h: "--qp-blood-h", fw: 25, fh: 25 },
-    signature: { w: "--qp-sign-w", h: "--qp-sign-h", fw: 200, fh: 100 },
   };
 
   var ASSET_URLS = {
@@ -153,13 +152,7 @@
     logoRight: "/globe-logo.png",
     eye: "/eye-donation.png",
     blood: "/blood-donation.png",
-    // Authorised signature (original JPG, shown only when "Include Digital
-    // Signature" is ticked). Fixed path — never taken from form input.
-    signature: "/rajappa-sign.jpg",
   };
-
-  var SIGNATURE_ERROR_MESSAGE =
-    "Unable to load the digital signature. Please check the signature image or switch to manual signature mode.";
 
   var assetSizes = {};
 
@@ -817,16 +810,10 @@
     });
   }
 
-  function preloadAssets(includeSignature) {
-    // The signature image is optional: it is only loaded (and only required)
-    // in digital-signature mode, so a missing file never affects manual mode.
-    var urls = Object.keys(ASSET_URLS)
-      .filter(function (k) {
-        return k !== "signature" || includeSignature === true;
-      })
-      .map(function (k) {
-        return ASSET_URLS[k];
-      });
+  function preloadAssets() {
+    var urls = Object.keys(ASSET_URLS).map(function (k) {
+      return ASSET_URLS[k];
+    });
 
     var fontsReady =
       document.fonts && document.fonts.ready
@@ -1287,74 +1274,16 @@
       return;
     }
 
-    startPreview(root, payload, resolved.columns);
-  });
-
-  /* Digital signature is ONLY used when the flag is strictly boolean true. */
-  function wantsDigitalSignature(data) {
-    return !!data && data.includeDigitalSignature === true;
-  }
-
-  function signatureImageReady() {
-    var info = assetSizes[ASSET_URLS.signature];
-    return !!(info && info.ok && info.w > 0 && info.h > 0);
-  }
-
-  function renderSignatureError(root, onRetry) {
-    var box = el("div", "qp-error");
-
-    var message = el("p", "");
-    message.textContent = SIGNATURE_ERROR_MESSAGE;
-    box.appendChild(message);
-
-    var actions = el("div", "qp-error__actions");
-
-    var retry = el("button", "qp-btn qp-btn--primary", "Retry");
-    retry.type = "button";
-    retry.addEventListener("click", onRetry);
-
-    var back = el("button", "qp-btn qp-btn--ghost", "Close");
-    back.type = "button";
-    back.addEventListener("click", function () {
-      window.close();
-    });
-
-    actions.appendChild(retry);
-    actions.appendChild(back);
-    box.appendChild(actions);
-
-    var hint = el("p", "qp-error__hint");
-    hint.textContent =
-      "Close this tab, return to the form and untick “Include Digital Signature” to sign manually.";
-    box.appendChild(hint);
-
-    root.appendChild(box);
-  }
-
-  // Wait for logos + fonts (+ the signature, when selected) first so
-  // measurement, preview, PDF and print all use the same, final geometry.
-  function startPreview(root, payload, columns) {
-    var withSignature = wantsDigitalSignature(payload.data);
-
-    return preloadAssets(withSignature)
+    // Wait for logos + fonts first so measurement, preview, PDF and print all
+    // use the same, final geometry.
+    preloadAssets()
       .catch(function (error) {
         console.warn("[QuotationPrint] Asset preload problem:", error);
       })
       .then(function () {
-        if (withSignature && !signatureImageReady()) {
-          // Never silently produce an unsigned document in digital mode.
-          root.textContent = "";
-          renderSignatureError(root, function () {
-            root.textContent = "";
-            startPreview(root, payload, columns);
-          });
-          return;
-        }
-
-        buildDocument(root, payload.data, payload.summary, columns);
+        buildDocument(root, payload.data, payload.summary, resolved.columns);
       });
-  }
-
+  });
   /* ============================ BLOCK BUILDERS ============================ */
 
   function buildHeaderNode(companyName) {
@@ -1418,7 +1347,7 @@
       el(
         "p",
         "qp-footer__address",
-        "Unit 2 :S.F. No: 436 / 5A, Near B K Bharath Township, Thanjavur Main Road, Valavanthankottai, Trichy - 620015",
+        "S.F. No: 436 / 5A, Near B K Bharath Township, Thanjavur Main Road, Valavanthankottai, Trichy - 620015",
       ),
     );
 
@@ -1836,56 +1765,30 @@
     );
   }
 
-  /* The signature area has the SAME fixed height in both modes (manual and
-     digital), so ticking / unticking the option never moves the closing
-     block. Manual mode: an empty space, no placeholder text, no image.
-     Digital mode: the original JPG, fitted proportionally into a 200 x 100 px
-     box using its natural width/height (explicit pixel size, no object-fit). */
-  function buildSignatureNode(
-    companyName,
-    signatures,
-    designation,
-    includeSignature,
-  ) {
-    var sigHtml =
-      "<p>For " +
-      escapeHtml(companyName) +
-      '</p><div class="qp-signature__space"></div><p class="qp-signature__name">' +
-      escapeHtml(pick(signatures, ["preparedBy"], "")) +
-      "</p>";
+  /* Compact closing, no signature space (the quotation is not signed):
+       For <company>
+       <name>
+       <designation>
+     The name / designation lines are only written when they have a value. */
+  function buildSignatureNode(companyName, signatures, designation) {
+    var sigHtml = "<p>For " + escapeHtml(companyName) + "</p>";
+
+    var signatory = pick(signatures, ["preparedBy"], "");
+    if (signatory) {
+      sigHtml += '<p class="qp-signature__name">' + escapeHtml(signatory) + "</p>";
+    }
 
     if (designation) sigHtml += "<p>" + escapeHtml(designation) + "</p>";
 
-    var node = el("div", "qp-signature", sigHtml);
-
-    if (includeSignature) {
-      var space = node.querySelector(".qp-signature__space");
-      space.appendChild(
-        buildLogoBox(
-          ASSET_URLS.signature,
-          "Authorised signature",
-          "signature",
-          "qp-signature__image",
-        ),
-      );
-    }
-
-    return node;
+    return el("div", "qp-signature", sigHtml);
   }
 
-  /* Closing text + company name + signature area + signatory label form ONE
-     unbreakable block, so pagination can never split them across pages. */
-  function buildClosingBlockNode(
-    companyName,
-    signatures,
-    designation,
-    includeSignature,
-  ) {
+  /* Closing text + company + name + designation form ONE unbreakable block,
+     so pagination can never split them across pages. */
+  function buildClosingBlockNode(companyName, signatures, designation) {
     var block = el("div", "qp-closing-block");
     block.appendChild(buildClosingNode());
-    block.appendChild(
-      buildSignatureNode(companyName, signatures, designation, includeSignature),
-    );
+    block.appendChild(buildSignatureNode(companyName, signatures, designation));
     return block;
   }
 
@@ -2154,12 +2057,7 @@
     }
 
     pushAT(
-      buildClosingBlockNode(
-        companyName,
-        signatures,
-        data.designation,
-        wantsDigitalSignature(data) && signatureImageReady(),
-      ),
+      buildClosingBlockNode(companyName, signatures, data.designation),
     );
 
     document.body.removeChild(sandbox);

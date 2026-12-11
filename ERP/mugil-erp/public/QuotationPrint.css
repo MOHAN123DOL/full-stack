@@ -24,10 +24,6 @@
   --qp-eye-h: 25px;
   --qp-blood-w: 25px;
   --qp-blood-h: 25px;
-  /* Digital signature box (maximum size; the JPG is fitted inside it) and
-     the fixed height of the signature area in BOTH signature modes. */
-  --qp-sign-w: 160px;
-  --qp-sign-h: 100px;
   --qp-accent: #7c3aed;
   --qp-accent-2: #f97316;
   --qp-rule: #b28858;
@@ -112,19 +108,6 @@ body {
   text-align: center;
   font-family: "Segoe UI", Arial, sans-serif;
   color: #4b5563;
-}
-
-.qp-error__actions {
-  display: flex;
-  justify-content: center;
-  gap: 10px;
-  margin-top: 14px;
-}
-
-.qp-error__hint {
-  margin-top: 12px;
-  font-size: 13px;
-  color: #6b7280;
 }
 
 .qp-error__list {
@@ -588,9 +571,8 @@ body {
   color: #000000;
 }
 
-/* Closing text + company name + signature area + signatory label: one
-   unbreakable block (flow-root keeps its inner margins inside the measured
-   height, so pagination measures exactly what is drawn). */
+/* Closing text + company + name + designation: one unbreakable block
+   (flow-root keeps inner margins inside the measured height). */
 .qp-closing-block {
   display: flow-root;
   break-inside: avoid;
@@ -602,7 +584,7 @@ body {
 }
 
 .qp-signature {
-  margin-top: 0; /* was 15px: removed the gap under "Thanking You," */
+  margin-top: 0; /* compact: lines follow each other directly */
   font-family: "Times New Roman", Times, serif;
   font-size: 13px;
   line-height: 1.4;
@@ -614,44 +596,9 @@ body {
   font-family: "Times New Roman", Times, serif;
 }
 
-/* Keep the signature and its labels on the same left-side axis. */
-.qp-signature__space {
-  width: var(--qp-sign-w);
-  height: var(--qp-sign-h);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin-left: 0;
-  border: none;
-}
-
-.qp-signature__space .qp-logo-box {
-  justify-content: center;
-  align-items: center;
-}
-
-.qp-signature__name,
-.qp-signature__name + p {
-  width: var(--qp-sign-w);
-  min-width: 0;
-  max-width: 100%;
-  text-align: center;
-  margin-left: 0;
-  margin-right: 0;
-}
-
-/* The signature is the untouched original JPG: no filter, border, shadow or
-   background change. Size comes from explicit pixel width/height. */
-.qp-signature__image img {
-  border: 0;
-  box-shadow: none;
-  filter: none;
-  background: none;
-}
-
 .qp-signature__name {
   font-family: "Times New Roman", Times, serif;
-  font-weight: 700;
+  font-weight: 400; /* name is normal weight, same as the lines around it */
 }
 
 /* ========================================================================
@@ -1016,9 +963,5 @@ body {
 }
 
 .qp-closing p:first-child {
-  margin-top: 1.5em !important;
-}
-
-.qp-closing p:nth-child(2) {
   margin-top: 1.5em !important;
 }

@@ -158,7 +158,7 @@
    * --pop-sign-w / --pop-sign-h CSS variables so CSS stays the single
    * source of truth; these fallbacks match the CSS defaults.
    */
-  var SIGNATURE_BOX_FALLBACK = { width: 160, height: 100 };
+  var SIGNATURE_BOX_FALLBACK = { width: 160, height: 70 };
 
   /*
    * Set by the boot code once the signature JPG has loaded successfully
@@ -2500,6 +2500,26 @@
         ),
       ),
     );
+
+    /*
+     * Hard left alignment: the signature, name, company and location start
+     * on the same left edge as "Yours faithfully,". Set inline so no other
+     * stylesheet can centre them.
+     */
+    signoff.style.cssText +=
+      ";width:auto;margin-left:0;margin-right:0;padding:0;text-align:left;";
+
+    var signoffChildren = signoff.children;
+
+    for (var i = 0; i < signoffChildren.length; i++) {
+      signoffChildren[i].style.textAlign = "left";
+      signoffChildren[i].style.marginLeft = "0";
+      signoffChildren[i].style.paddingLeft = "0";
+      signoffChildren[i].style.textIndent = "0";
+    }
+
+    signSpace.style.justifyContent = "flex-start";
+    signSpace.style.width = "auto";
 
     wrap.appendChild(signoff);
 

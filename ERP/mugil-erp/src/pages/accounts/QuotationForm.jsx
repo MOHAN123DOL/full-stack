@@ -198,11 +198,6 @@ const normalizeQuoteData = (raw) => {
 
     vendor: normalizeVendor(source.vendor),
     signatures: normalizeSignatures(source.signatures),
-
-    // Manual signing is the default. Only a strict boolean true enables the
-    // digital signature image, so existing documents (which have no such
-    // property) and any odd value fall back to manual mode.
-    includeDigitalSignature: source.includeDigitalSignature === true,
   };
 };
 
@@ -2514,29 +2509,6 @@ export default function QuotationForm() {
                 onChange={(e) => set("designation", e.target.value)}
               />
             </label>
-          </div>
-        </section>
-
-        {/* 09 SIGNATURE SETTINGS */}
-        <section className="form-section">
-          <h3 className="form-section-title">Signature Settings</h3>
-
-          <div className="signature-settings">
-            <label className="signature-settings__checkbox">
-              <input
-                type="checkbox"
-                checked={data.includeDigitalSignature === true}
-                onChange={(e) =>
-                  set("includeDigitalSignature", e.target.checked)
-                }
-              />
-              <span>Include Digital Signature</span>
-            </label>
-
-            <p className="signature-settings__help">
-              Enable this option to include the authorised signature image in
-              the document. Leave it unchecked for manual signing.
-            </p>
           </div>
         </section>
 

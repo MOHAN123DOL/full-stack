@@ -5,7 +5,7 @@
 /* Signature layout box (shared by manual + digital modes) and donation row. */
 :root {
   --pop-sign-w: 160px;
-  --pop-sign-h: 100px;
+  --pop-sign-h: 70px;
 
   /*
    * Donation row (Tamil text + icons) is nudged down inside the footer.
@@ -687,13 +687,13 @@ body {
    ========================================================================= */
 
 /*
- * Compact signature block, kept on the left. The box is --pop-sign-w wide;
- * the signature image, name, company and location all share its centre
- * axis. The same box (and height) is used in manual and digital modes, so
+ * Compact signature block, kept on the left. The signature image, name,
+ * company and location are all left-aligned on the same edge as
+ * "Yours faithfully,". The same box (and height) is used in manual and digital modes, so
  * the closing section never shifts when the mode changes.
  */
 .pop-signoff {
-  width: var(--pop-sign-w);
+  width: auto;
 
   margin-top: 12px;
   margin-left: 0;
@@ -703,7 +703,7 @@ body {
   font-size: 11px;
   line-height: 1.3;
 
-  text-align: center;
+  text-align: left;
 }
 
 .pop-signoff__space {
@@ -712,7 +712,7 @@ body {
 
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
 
   margin: 0;
   padding: 0;
@@ -739,7 +739,7 @@ body {
 
   max-width: 100%;
 
-  text-align: center;
+  text-align: left;
   text-decoration: none;
 
   overflow-wrap: anywhere;
